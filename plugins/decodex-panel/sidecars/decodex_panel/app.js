@@ -66,9 +66,18 @@ const queueExits = new Map();
 const viewAnimations = new WeakMap();
 const markdownCache = new Map();
 const liveItems = new WeakSet();
-let renderTimer, displayedThread, displayedTab, displayedDiff;
+let renderTimer, displayedThread, displayedTab, displayedDiff, streamGrowth;
+const streamScroll = new StreamScroll($("content"), (upward) => {
+  const content = $("content");
+  if (state.tab !== "stream" || content.dataset.tab !== "stream") return;
+  streamScroll.stop();
+  state.follow = !upward && streamScroll.bottom - content.scrollTop < 64;
+  $("jump").hidden = state.follow;
+});
 const mediaView = new ThreadMediaView($("content"), fetchPanel, () => {
-  if (state.tab === "stream" && state.follow) $("content").scrollTop = $("content").scrollHeight;
+  if (state.tab !== "stream" || !state.follow) return;
+  if (streamScroll.frame !== null) streamScroll.keepFollowing();
+  else streamScroll.jump(streamScroll.bottom);
 });
 
 let threadTooltipAnchor, threadTooltipTimer, threadTooltipX, threadTooltipY;
@@ -235,6 +244,8 @@ function updateMarkup(node, value) {
 
 reducedMotion.addEventListener("change", () => {
   if (!reducedMotion.matches) return;
+  if (state.tab === "stream" && state.follow && streamScroll.target !== null) streamScroll.jump(streamScroll.bottom);
+  else streamScroll.stop(true);
   for (const animation of document.getAnimations()) {
     if (["mount-in", "view-in", "stream-fade"].includes(animation.id)) animation.cancel();
   }
@@ -655,11 +666,14 @@ function queueHTML() {
 }
 
 function renderThread() {
+  const liveGrowth = streamGrowth;
+  streamGrowth = undefined;
   const row = state.rows.get(state.selected);
   $("app").dataset.view = state.inside && row ? "detail" : "overview";
   $("threadView").hidden = !row;
   $("unselected").hidden = Boolean(row);
   if (!row) {
+    streamScroll.stop(true);
     displayedThread = null;
     setSpeedMenu(false);
     mediaView.hydrate(null);
@@ -692,6 +706,7 @@ function renderThread() {
   const tabChanged = displayedTab !== state.tab;
   const diffChanged = state.tab === "diff" && displayedDiff !== state.diffTurn;
   if (threadChanged || tabChanged) {
+    streamScroll.stop(true);
     for (const exit of queueExits.values()) exit.finish();
     content.replaceChildren();
     rendered.delete(content);
@@ -708,6 +723,7 @@ function renderThread() {
   content.setAttribute("aria-labelledby", "tab-" + state.tab);
   content.dataset.tab = state.tab;
   const previousTop = content.scrollTop;
+  const previousBottom = streamScroll.bottom;
   const changed = state.tab === "stream" ? renderStream(content) :
     updateMarkup(content, state.tab === "diff" ? diffHTML() : queueHTML());
   if (threadChanged && wide.matches) animateView($("threadView"), 5);
@@ -718,12 +734,19 @@ function renderThread() {
   mediaView.hydrate(row);
   if (changed || state.anchor || state.resetScroll) {
     if (state.anchor) {
-      content.scrollTop = content.scrollHeight - state.anchor.height + state.anchor.top;
+      streamScroll.jump(content.scrollHeight - state.anchor.height + state.anchor.top);
       state.anchor = null;
     } else if (state.tab === "stream" && state.follow) {
-      content.scrollTop = content.scrollHeight;
+      // 只由可见的实时增量启动弹簧。初次加载、切换和历史回补直接落位。
+      const growing = liveGrowth && streamScroll.bottom > previousBottom &&
+        state.view.turns[liveGrowth]?.status === "inProgress";
+      if (!reducedMotion.matches && !threadChanged && !tabChanged && !state.resetScroll && content.clientHeight &&
+          (growing || streamScroll.frame !== null)) streamScroll.keepFollowing();
+      else streamScroll.jump(streamScroll.bottom);
     } else {
-      content.scrollTop = state.resetScroll ? (state.tab === "stream" ? state.streamTop : 0) : previousTop;
+      // 手动回看时不重置位置，也让已经产生的视觉回弹自行归零。
+      if (state.resetScroll) streamScroll.jump(state.tab === "stream" ? state.streamTop : 0);
+      else if (state.tab !== "stream") streamScroll.jump(previousTop);
     }
     state.resetScroll = false;
   }
@@ -799,6 +822,7 @@ function setSpeedMenu(open) {
 function setTab(tab) {
   if (tab === state.tab) return;
   hideThreadTooltip();
+  streamScroll.stop(true);
   if (state.tab === "stream") state.streamTop = $("content").scrollTop;
   state.tab = tab;
   state.resetScroll = true;
@@ -810,6 +834,8 @@ function selectThread(key, focusTitle = false) {
   if (!row) return;
   hideThreadTooltip();
   if (state.selected !== key) {
+    streamScroll.stop(true);
+    streamGrowth = undefined;
     state.selected = key;
     state.view = blank();
     state.viewCursor = 0;
@@ -939,6 +965,7 @@ function receive(event) {
     else {
       if (state.loading?.key === key) state.loading.events.push(event);
       applyDetail(event);
+      if (event.kind === "delta" && event.suffix && state.tab === "stream") streamGrowth = event.turnId;
     }
   }
   if (wide.matches && !state.selected && state.rows.size) selectFirst();
@@ -1243,6 +1270,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 $("back").addEventListener("click", () => {
+  streamScroll.stop(true);
   state.inside = false;
   $("app").dataset.view = "overview";
   $("threads").querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
@@ -1275,15 +1303,32 @@ $("content").addEventListener("change", (event) => {
     paint();
   }
 });
-$("content").addEventListener("scroll", () => {
-  const c = $("content");
-  if (state.tab !== "stream" || c.dataset.tab !== "stream") return;
-  state.follow = c.scrollHeight - c.clientHeight - c.scrollTop < 64;
-  $("jump").hidden = state.follow;
+function pauseStreamFollow() {
+  /*
+   * 原生滚动发生前就停止追底，滚动事件再负责判断何时回到底部。
+   */
+  if (state.tab !== "stream" || $("content").dataset.tab !== "stream" || !streamScroll.bottom) return;
+  state.follow = false;
+  streamScroll.stop();
+  $("jump").hidden = false;
+}
+
+$("content").addEventListener("scroll", () => streamScroll.observeScroll(), { passive: true });
+$("content").addEventListener("wheel", (event) => {
+  if (!event.ctrlKey && event.deltaY < 0) pauseStreamFollow();
+}, { passive: true });
+let touchY;
+$("content").addEventListener("touchstart", (event) => {
+  touchY = event.touches.length === 1 ? event.touches[0].clientY : undefined;
+}, { passive: true });
+$("content").addEventListener("touchmove", (event) => {
+  const y = event.touches.length === 1 ? event.touches[0].clientY : undefined;
+  if (y > touchY) pauseStreamFollow();
+  touchY = y;
 }, { passive: true });
 $("jump").addEventListener("click", () => {
   state.follow = true;
-  $("content").scrollTop = $("content").scrollHeight;
+  streamScroll.jump(streamScroll.bottom);
   $("jump").hidden = true;
 });
 $("prompt").addEventListener("input", () => {

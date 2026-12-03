@@ -1544,6 +1544,54 @@ assert.equal(timers.size, 0);
 """)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
+    def test_stream_scroll_retargets_and_releases_for_manual_scroll(self):
+        '''
+        用可控帧时钟验证连续追底保留速度，用户滚动后只收掉视觉位移。
+        '''
+        self.run_view(r"""
+let pending, clock = 0;
+const requestAnimationFrame = callback => { assert.equal(pending, undefined); pending = callback; return 1; };
+const cancelAnimationFrame = () => { pending = undefined; };
+const advance = () => { const step = pending; pending = undefined; step(clock += 16); };
+const style = { removeProperty(name) { delete this[name]; } };
+const content = { scrollTop: 500, scrollHeight: 1000, clientHeight: 500,
+  querySelector: () => ({style}) };
+const manual = [];
+const scroll = new StreamScroll(content, upward => { manual.push(upward); scroll.stop(); });
+content.scrollHeight += 26;
+scroll.keepFollowing();
+advance();
+const speed = scroll.velocity;
+assert(content.scrollTop > 500 && content.scrollTop < 526);
+content.scrollHeight += 30;
+scroll.keepFollowing();
+assert.equal(scroll.velocity, speed);
+let peak = 0, previous = content.scrollTop;
+for (let i = 0; i < 60 && pending; i++) {
+  advance();
+  assert(content.scrollTop >= previous && content.scrollTop <= 556);
+  previous = content.scrollTop;
+  peak = Math.max(peak, -scroll.offset);
+}
+assert(peak > 4 && peak <= 7);
+assert.equal(content.scrollTop, 556);
+assert.equal(style.transform, undefined);
+assert.deepEqual(manual, []);
+content.scrollHeight += 60;
+scroll.keepFollowing();
+for (let i = 0; i < 28 && scroll.offset > -2; i++) advance();
+assert(scroll.offset < -2);
+content.scrollTop -= 80;
+scroll.observeScroll();
+const manualTop = content.scrollTop;
+assert.deepEqual(manual, [true]);
+assert.equal(scroll.target, null);
+while (pending) advance();
+assert.equal(content.scrollTop, manualTop);
+assert.equal(style.transform, undefined);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
     def test_stream_offsets_skip_existing_text_and_mark_only_rendered_suffix(self):
         '''
         验证文本跨 Markdown 节点时的后缀位置，以及语法重解析时的安全退化。

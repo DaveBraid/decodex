@@ -46,7 +46,7 @@ function patchStreamText(node, value, offsets, desired) {
     chunk.textContent = value.slice(start);
     node.append(chunk);
     const entry = { node: chunk, animation: chunk.animate([{ opacity: 0 }, { opacity: 1 }],
-      { id: "stream-fade", duration: 280, easing: "ease-out", fill: "backwards" }) };
+      { id: "stream-fade", duration: 680, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "backwards" }) };
     run.pending.push(entry);
     run.value = value;
     const settle = () => {
@@ -88,6 +88,118 @@ function patchStreamText(node, value, offsets, desired) {
     if (node.data !== value) node.data = value;
   }
   return node;
+}
+
+function stepStreamSpring(position, velocity, target, seconds) {
+  /*
+   * 小步积分欠阻尼弹簧，输入位置、速度和最新目标，返回下一帧的位置与速度。
+   */
+  const steps = Math.max(1, Math.ceil(seconds * 120));
+  const dt = seconds / steps;
+  for (let step = 0; step < steps; step++) {
+    velocity += (290 * (target - position) - 19 * velocity) * dt;
+    position += velocity * dt;
+  }
+  return { position, velocity };
+}
+
+class StreamScroll {
+  constructor(content, onManualScroll) {
+    this.content = content;
+    this.onManualScroll = onManualScroll;
+    this.top = content.scrollTop;
+    this.target = null;
+    this.offset = 0;
+    this.frame = null;
+    this.tick = this.tick.bind(this);
+  }
+
+  get bottom() {
+    return Math.max(0, this.content.scrollHeight - this.content.clientHeight);
+  }
+
+  keepFollowing() {
+    /*
+     * 更新追底目标。连续增量沿用位置和速度，已贴底时无需启动新动画。
+     */
+    const bottom = this.bottom;
+    if (this.target === null) {
+      if (bottom <= this.content.scrollTop) return;
+      this.position = this.content.scrollTop;
+      this.velocity = 0;
+    }
+    this.target = bottom;
+    this.timeline = this.content.querySelector(".timeline");
+    this.schedule();
+  }
+
+  schedule() {
+    if (this.frame === null) this.frame = requestAnimationFrame(this.tick);
+  }
+
+  observeScroll() {
+    /*
+     * 比较浏览器实际位置与最近一次写入，区分手动滚动和驱动器产生的滚动事件。
+     */
+    const top = this.content.scrollTop;
+    const expected = Math.min(this.top, this.bottom); // 内容缩短时浏览器会自动夹紧。
+    this.top = top;
+    if (Math.abs(top - expected) > .5) this.onManualScroll(top < expected);
+  }
+
+  write(top) {
+    this.content.scrollTop = top;
+    this.top = this.content.scrollTop;
+  }
+
+  stop(immediate = false) {
+    /*
+     * 立刻交还滚动控制；仅让剩余的视觉位移归零。切换页面时直接清空。
+     */
+    this.target = null;
+    if (!immediate && this.offset) { this.schedule(); return; }
+    if (this.frame !== null) cancelAnimationFrame(this.frame);
+    this.frame = null;
+    this.time = undefined;
+    this.offset = 0;
+    this.timeline?.style.removeProperty("transform");
+    this.timeline = null;
+  }
+
+  jump(top) {
+    this.stop(true);
+    this.write(top);
+  }
+
+  tick(now) {
+    /*
+     * 滚动位置最多到实际底部，超出的弹簧位移改由时间线向上平移表现。
+     * 向上的变换保留底部余白，不会扩大可滚动范围或遮住最后一行。
+     */
+    this.frame = null;
+    const dt = Math.min(.04, Math.max(0, (now - (this.time ?? now - 16)) / 1000));
+    this.time = now;
+    let overshoot = 0;
+    if (this.target !== null) this.observeScroll();
+    if (this.target !== null) {
+      this.target = this.bottom;
+      const { position, velocity } = stepStreamSpring(this.position, this.velocity, this.target, dt);
+      this.position = position;
+      this.velocity = velocity;
+      const top = Math.min(this.target, Math.max(this.top, position));
+      if (top !== this.top) this.write(top);
+      overshoot = -7 * Math.tanh(Math.max(0, position - this.target) / 3);
+      if (Math.abs(position - this.target) < .35 && Math.abs(velocity) < 6) {
+        this.write(this.target);
+        this.target = null;
+      }
+    }
+    // 新目标变化时，视觉偏移也连续过渡；停止追底后只归零，不再写 scrollTop。
+    this.offset += (overshoot - this.offset) * (1 - Math.exp(-35 * dt));
+    if (this.target === null && Math.abs(this.offset) < .08) { this.stop(true); return; }
+    if (this.timeline) this.timeline.style.transform = `translate3d(0, ${this.offset.toFixed(3)}px, 0)`;
+    this.schedule();
+  }
 }
 
 function markupKey(node) {
