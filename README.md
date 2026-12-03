@@ -1,4 +1,4 @@
-# DeCodex
+# DeCodex 2.0
 
 > **Decode Codex**: Use your preferred conversational AI agent (Antigravity, Claude Code, etc.) as a human-readable translation, orchestration, and low-token dispatch layer over GPT/Codex.
 
@@ -33,7 +33,9 @@ Codex is great at grinding through real engineering work—editing repos, runnin
 ```mermaid
 flowchart LR
     U["You"] <-->|"Readable chat, decisions & steering"| A["Orchestrator Agent<br/>(Antigravity / Claude Code / ...)"]
+    U <-->|"Live threads, files & projects"| P["Antigravity Sidecar"]
     A -->|"Single CLI entry"| D["decodex"]
+    P -->|"Shared app-server transport"| D
     D <-->|"Unix WebSocket"| LD["Local codex app-server daemon"]
     D <-->|"SSH + codex app-server proxy"| RD["Remote codex app-server daemon<br/>(survives laptop sleep)"]
     LD <--> APP["Codex / ChatGPT Desktop App<br/>(optional GUI, always in sync)"]
@@ -46,6 +48,7 @@ flowchart LR
 - Python 3.9+
 - Codex CLI (`0.169+` recommended, or macOS ChatGPT.app with bundled Codex CLI)
 - For remote hosts: passwordless SSH alias in `~/.ssh/config` with `codex` installed on the remote machine
+- For Sidecar media and file transfers over SSH, install `python3` on the remote host as well.
 
 ### Install
 
@@ -65,12 +68,68 @@ decodex doctor --hosts local,my-gpu-box
 
 ### Install the Agent Skill (Optional)
 
+The [public Agent Skill](skills/decodex/SKILL.md) asks the orchestrator to
+specify the objective, read-only boundaries, acceptance checks, and evidence
+in each prompt. Codex handles investigation and verification. For long
+orchestration chats, the Skill recommends `/compact` near 100k context tokens
+or reattaching to the same Codex thread with `decodex watch` from a fresh chat.
+
 Copy or register `skills/decodex` in your agent's skill directory (or via your skill manager):
 
 ```bash
 # Example: generic skills folder
 cp -r skills/decodex ~/.gemini/config/skills/decodex
 ```
+
+## Antigravity Sidecar
+
+The native **DeCodex** panel in Antigravity 2.37 adapts the MIT-licensed
+[Codex WebUI](https://github.com/lezi-fun/codex-webui) for local and SSH
+threads. The panel connects directly to existing Codex daemons. Panel
+activity consumes no Gemini tokens. Sending, guiding, and queueing work can
+start or extend Codex inference.
+
+1. From this checkout run `bash install.sh --sidecar`. The installer stages a
+   self-contained plugin at `~/.gemini/config/plugins/decodex-panel`.
+2. In Antigravity, open **Customizations → Installed** and enable **DeCodex**.
+   Enable the DeCodex Sidecar in the host if it shows a separate switch.
+   Restart Antigravity if the new plugin directory has yet to be discovered.
+3. In a conversation, select **DeCodex** from the side pane **+** menu.
+   Builds with a sidebar entrypoint can also open it under **Plugins** on the
+   left. Run the install command again to update a copy installed by the script.
+
+- **Multi-host overview.** Search and filter by the local host or an SSH host
+  registered in Codex. Recent pins running threads and shows four idle threads
+  by default. Internal Guardian review threads are filtered automatically.
+  Use the back arrow to return to the overview in a narrow pane. The list and
+  detail appear side by side at 760 CSS pixels and above.
+- **Native projects.** Threads are grouped by host and closest enclosing
+  project root. The panel reads Codex's project catalog and writes additions,
+  renames, icon changes, and removals back to it through SQLite or atomic JSON
+  updates. Removing a project entry preserves its directory and threads.
+  Restart an already-running Codex Desktop to reload its in-memory catalog.
+- **Live thread controls.** Open the conversation, unified diff, or native
+  queue. Use **引导** to guide a running turn and the square **停止** icon to
+  interrupt it. The lightning button defaults to off and shows Fast when the
+  daemon confirms it. Approval requests, Guardian denials, and questions are
+  read-only in the panel. Handle them in the main conversation.
+- **Media and files.** Images load on scroll and open in a zoomable viewer.
+  Local videos play directly and SSH videos load on click. Both support
+  seeking. File links download through the system browser in Antigravity.
+  The panel reads files under the working directory or explicitly referenced
+  by the thread, with credential paths excluded. SSH files cached in
+  `~/.decodex/cache/media` remain available offline. The default budget is
+  500 MiB across hosts, with limits of 20 MiB per image and 200 MiB per video
+  or other file.
+
+See the [plugin's third-party notices](plugins/decodex-panel/THIRD_PARTY_NOTICES.md).
+
+For a loopback preview, run
+`python3 -B plugins/decodex-panel/sidecars/decodex_panel/main.py --preview --local-only`
+and open the full URL printed by the process. Native snapshots are saved in
+the host's Sidecar data directory. Following a reconnect, the panel recovers
+persisted history and active requests. Transient output during the gap may be
+unavailable.
 
 ## Usage
 

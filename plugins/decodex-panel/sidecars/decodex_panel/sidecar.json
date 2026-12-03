@@ -1,0 +1,18 @@
+{
+  "command": "python3",
+  "args": ["-B", "main.py"],
+  "restart_policy": "always",
+  "display_name": "DeCodex",
+  "description": "Watch local and SSH Codex threads, review diffs, and send follow-ups.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "DeCodex",
+    "views": [
+      { "path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "DeCodex" },
+      { "path": "/overview", "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR", "title": "DeCodex" }
+    ]
+  }
+}

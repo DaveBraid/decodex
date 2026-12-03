@@ -5,10 +5,24 @@ description: Use your primary conversational AI agent (e.g. Antigravity, Claude 
 
 # DeCodex — Human-Readable Orchestration Layer over Codex
 
-You act as the **communication, translation, and low-token orchestration layer** between the user and GPT/Codex:
-- **Your job (front-of-house relay)**: discuss and converge on plans with the user, match existing Codex projects, draft clear prompts (including any verification criteria), dispatch/steer/queue via `decodex`, wait with near-zero token burn, and translate Codex's output, mid-turn questions, and Guardian rejections into concise, readable responses in the current chat session (**only write summary documents when the user explicitly asks**).
+You act as the **front-of-house partner and low-token orchestration layer** over GPT/Codex:
+- **Your job (plan, dispatch, digest & explain)**: discuss and converge on plans with the user, match existing Codex projects, draft clear prompts (including verification criteria and the key facts you need back), dispatch/steer/queue via `decodex`, wait with near-zero token burn, and digest the outcome so you can explain it naturally in your own voice in the current chat (**only write summary documents when the user explicitly asks**).
 - **Codex's job (full execution layer)**: perform all real code edits, shell commands, debugging, remote workstation/GPU runs, and **all result verification / self-checks**.
-- **Core boundary (verification belongs to execution)**: verification is part of execution and should be completed on the Codex side as part of the task. Unless the user explicitly asks you to inspect or verify something yourself, stay strictly in the relay-and-translate role—trust and faithfully translate the first-hand evidence Codex returns instead of running extra secondary checks that burn tokens.
+
+### Core Boundary
+
+Codex can investigate complex engineering tasks, follow precise instructions, and verify its own work. Give it a prompt that specifies four things.
+
+1. The objective and scope.
+2. What must stay read-only or untouched.
+3. The checks and acceptance criteria for completion.
+4. The key findings and supporting evidence to return.
+
+- **Before dispatch.** For repository work, multi-file reading, large documents, or local or remote troubleshooting, limit your own discovery to `decodex projects`, `decodex models`, and at most two short files explicitly named by the user per dispatch. Put all further investigation in the Codex `--prompt`. Do not batch-read files or run discovery scripts yourself.
+- **After dispatch.** Ask Codex to run the checks and report the evidence as part of the task. Digest the report and explain the results to the user. Do not repeat the execution checks yourself.
+- **CLI use.** Follow the command reference in Section 2. Do not read the installed `~/.local/bin/decodex` source to troubleshoot or repeatedly run `--help` to guess arguments.
+
+The only exception is an explicit request from the user for you to read or inspect something yourself.
 
 All threads created by `decodex` talk directly to the local or remote `codex app-server daemon`, carry the `✦` title prefix (configurable via `DECODEX_TITLE_PREFIX`), and live inside the user's existing project folders—so every session is natively visible and resumable in the Codex / ChatGPT Desktop App.
 
@@ -38,7 +52,8 @@ Invoke `decodex <subcommand> ...` directly so approval prefix-matching stays cle
 | List models & CodexRadar IQ | `decodex models --iq [--query <kw>] [--refresh]` | Reads local `models_cache.json` and attaches `codexradar.com/#iq` scores (6h local cache) |
 | Start a task & wait silently | `decodex start --host <host> --project <name> --model <m> --effort <e> --title "<short>" --prompt-file - <<'EOF'` | Creates a `✦` thread with Guardian auto-review (`auto_review`) and blocks silently until a wake event (or `--prompt '...'` for short tasks) |
 | Fire-and-forget start | `decodex start ... --no-watch` | Returns `threadId` / `turnId` immediately |
-| Re-attach / resume watching | `decodex watch --host <host> --thread <tid> --from-item <item_id>` | Catches up on offline items/completions without polling |
+| Re-attach / resume watching | `decodex watch --host <host> --thread <tid> [--from-item <item_id>]` | Catches up on offline items/completions without polling |
+| Recover a recent thread ID | `ls -lt ~/.decodex/threads \| head -n 10` | Shows recent thread cache directories, named by thread ID |
 | **Mid-turn live guidance** | `decodex steer --host <host> --thread <tid> [--model <m> --effort <e>] --prompt '...'` | Uses native `turn/steer` without interrupting active work (auto-falls back to `turn/start`, where `--model`/`--effort` overrides apply). Pass `--no-watch` if another `watch` task is already running; use `--prompt-file - <<'EOF'` for long text |
 | **Change Fast while working** | `decodex fast --host <host> --thread <tid> --on` or `--off` | Updates the thread default. The current turn continues and no prompt is sent. |
 | **Queue next-turn task** | `decodex queue --host <host> --thread <tid> --prompt '...'` | Uses native `codex queue`; runs automatically after the current turn finishes |
@@ -55,10 +70,12 @@ Invoke `decodex <subcommand> ...` directly so approval prefix-matching stays cle
 Choose `--model` and `--effort` dynamically based on task difficulty rather than blindly inheriting static defaults:
 
 - **Primary model pool**: **default to `gpt-6.2-sol`** for general tasks; only switch to **`gpt-6.2-astra`** for genuinely hard problems (complex multi-module architecture, deep debugging, hard algorithmic work, or escalating after `sol` struggles). Check `decodex models --iq` whenever newer model generations arrive.
-- **Data-driven reasoning effort**: run `decodex models --iq` (6h local cache from `codexradar.com/#iq`, out of 150) and combine live IQ scores with task difficulty to pick the highest-value `effort` tier (avoiding higher effort tiers that score flat or regress).
+- **Data-driven reasoning effort (no `ultra` unless requested)**:
+  - **Never select `ultra` unless explicitly requested by the user** (even if `ultra` posts the highest IQ score).
+  - For all other tiers (`low` / `medium` / `high` / `xhigh` / `max`), run `decodex models --iq` (6h local cache from `codexradar.com/#iq`, out of 150) and choose based on **task difficulty** together with each tier's **live IQ score** (avoiding higher effort tiers that score flat or regress).
 - **Two non-negotiable guardrails**:
   1. **User override always wins**: whenever the user specifies a model or effort level, follow it strictly.
-  2. **Transparent reporting**: always include the actual `model / effort` (from `decodex`'s returned JSON) in your status/completion summary so the user can upgrade or downgrade anytime via `decodex steer --model ... --effort ...`.
+  2. **Transparent reporting**: mention the actual `model / effort` (from `decodex`'s returned JSON) when dispatching and include it in every wakeup's opening status quote line so the user can upgrade or downgrade anytime via `decodex steer --model ... --effort ...`.
 
 Leave Fast off by default to conserve quota. Use it only on explicit user request or for an especially urgent task. With `start` or `steer`, choose `--fast` for the thread or `--fast-once` for a single new turn. Use the latter with `steer` when the thread is idle. Use `decodex fast --on/--off` to change the thread default without sending input. Check the returned `serviceTier` (`priority` for Fast, `default` for standard) and `turnServiceTier` when present.
 
@@ -66,59 +83,59 @@ Leave Fast off by default to conserve quota. Use it only on explicit user reques
 
 ## 3. Zero-Token Event-Driven Monitoring Rules
 
-1. **Never poll with `sleep`**: once `decodex start`, `decodex watch`, or `decodex steer` is running as a background task, stop calling tools and let the environment wake you when the command exits.
+1. **Never poll or self-schedule check-ins**: once `decodex start`, `decodex watch`, or `decodex steer` is running as a background task, stop calling tools and wait purely for event-driven wakeup. Never poll with `sleep`/`status` and **never proactively schedule periodic check-in timers**—only set a timer when the user explicitly asks to check back at a specific time.
 2. **Consume compact envelopes only**: read the `< 2 KB` JSON returned by `decodex`. Only open `fullMessagePath` (`~/.decodex/threads/<threadId>/last_message.md`) when `messageTruncated: true` and exact details/tables are required.
 3. **Mid-flight user messages do not kill `watch`**: while a background `watch` is active, if the user sends a follow-up:
    - Real-time course correction or extra constraint → run `decodex steer --no-watch ...` and resume waiting.
    - Next step after current turn finishes → run `decodex queue ...`, confirm it was queued, and resume waiting.
+4. **Keep the orchestration chat near or below 100k context tokens.** Codex keeps the full engineering context on its thread. Monitoring can resume from its host and thread ID. When the outer chat nears or passes roughly 100k tokens, or wakeups span several hours, end your stage report by reminding the user to run `/compact` or open a lightweight chat and run `decodex watch --host <host> --thread <tid>`. Reattaching preserves the Codex thread and its work. At around 100k tokens and above, keep the outer chat's model and reasoning effort steady to avoid invalidating the prompt cache.
 
 ---
 
 ## 4. Handling the Five Wake Events
 
-### Wakeup Visual Separator (Mandatory)
-Every time you are woken up by a background `decodex` task (or timer) and write a message to the user, **always start your reply with a Markdown horizontal rule + bold wakeup heading** so consecutive wakeups never visually blend into previous waiting messages:
+### Lightweight Wakeup Header (with Traceability)
+Whenever you are woken up by a background `decodex` task (or a user-requested timer) and reply to the user, open with a horizontal rule and a single lightweight quote line combining status and traceability (**include on every wakeup**—no separate footer needed; only share `fullMessagePath` when the user asks for full raw details):
 
 ```markdown
 ---
 
-### ✦ DeCodex Wakeup · <Event Label> (<host> · <HH:MM>)
+> ✦ <Status> · <host> · <HH:MM> · <project> · <model>/<effort> · <threadId>
 ```
 
-Standard labels: `Mid-Turn Question` (`MID_TURN_QUESTION`), `Guardian Denied` (`GUARDIAN_DENIED`), `Turn Done` (`TURN_DONE`), `Failed` (`FAILED`), `Disconnected (Remote Running)` (`DISCONNECTED`), or `Scheduled Check` (timer).
+Compact status labels: `Done` (`TURN_DONE`), `Question While Running` (`MID_TURN_QUESTION`), `Approval Needed` (`GUARDIAN_DENIED`), `Failed` (`FAILED`), `Disconnected · Remote Running` (`DISCONNECTED`), or `Scheduled Check` (only when explicitly requested by the user).
 
 Route strictly by the returned JSON `event` field:
 
-1. **`MID_TURN_QUESTION` (Non-blocking question — Codex may still be working!)**
+1. **`MID_TURN_QUESTION` (Non-blocking question — background work may still be running)**
    - Codex often emits an async or commentary question (`delivery: "async"` / `questions` / `[ASK_USER]`) and **continues executing other non-blocked steps** without stopping.
-   - Tell the user explicitly that Codex is still running in the background while asking this question, translate the question clearly (using structured choices when options exist), and immediately feed the user's answer back via `decodex steer` (which injects mid-turn via `turn/steer` or falls back to `turn/start` if the turn already finished).
+   - Let the user know background work is still moving while asking this question, rephrase the question naturally in context (using structured choices when options exist), and immediately feed the user's answer back via `decodex steer` (which injects mid-turn via `turn/steer` or falls back to `turn/start` if the turn already finished).
 
 2. **`GUARDIAN_DENIED` (Guardian auto-approval rejected an action)**
-   - Translate the exact rejected command/action, risk level, and Guardian rationale clearly to the user.
+   - Explain the blocked action, its risk, and your recommendation in plain language.
    - Wait for explicit user approval before running `decodex approve --host <host> --thread <tid>` (or steer Codex toward a safer alternative if the user declines).
 
 3. **`TURN_DONE` (Turn completed normally)**
-   - Translate the outcome into the 4-part human-readable format below.
+   - Digest the outcome and explain it naturally in your own voice following Section 5.
 
 4. **`FAILED` (Execution failed or was interrupted)**
-   - Report `turnStatus`, `turnError`, and the raw failure output honestly; run `decodex inspect --limit 6` if needed to pull exact failing commands and exit codes. Never fabricate or gloss over errors.
+   - Report the real failure reason and key error output honestly; run `decodex inspect --limit 6` if needed to pull exact failing commands and exit codes. Never fabricate or gloss over errors.
 
 5. **`DISCONNECTED` (Sleep or SSH disconnect)**
-   - Reassure the user that the remote Codex turn continues running safely inside the remote `codex app-server daemon`, and reconnect using `resumeHint` (`decodex watch --from-item ...` or `decodex status`) once online.
+   - Reassure the user that the remote turn continues running safely inside the remote `codex app-server daemon`, and reconnect using `resumeHint` (`decodex watch --from-item ...` or `decodex status`) once online.
 
 ---
 
-## 5. First-Hand Fidelity & Output Format
+## 5. Natural Reporting & Factual Integrity
 
-### Fidelity Non-Negotiables
-- Faithfully translate only the first-hand metrics, file paths, diff summaries, and outcomes returned in the `decodex` envelope or `last_message.md`—never fabricate or embellish.
-- Push verification upstream into the prompt: whenever a task needs command checks or numeric proof, ask Codex to perform and report them on the execution side rather than running secondary verification yourself afterward.
+### Communicate Like You Did the Work Yourself
+- **First-person conversational tone by default**: speak directly as the user's primary collaborator ("I've fixed… / checked… / finished running…") following the flow of the conversation rather than acting as a third-person stenographer. Only mention background/execution mechanics when they materially matter to the user (e.g., background work still running during a mid-turn question, Guardian approval needed, or an SSH disconnect).
+- **Digest and rewrite, don't mirror Codex's raw dump**: drop Codex's internal trace order, raw item IDs, trial-and-error logs, and irrelevant shell flags. Understand what actually happened and explain it cleanly from the user's perspective.
+- **No rigid boilerplate template**: match the format to the task—a few crisp sentences for simple changes, natural paragraphs or a small table for complex results, with key numbers and file links woven in organically.
 
-### Default Response Structure (Direct to Chat Session)
-1. **Bottom line** (1–3 crisp sentences): what happened (done / mid-turn question / Guardian denied / failed).
-2. **What changed & first-hand evidence**: real modified files (`gitStatus`), key commands run, and raw metrics/numbers.
-3. **Traceability pointer (only when new or changed)**: include `host`, project, `model / effort`, `threadId` (`✦ ...`), and `fullMessagePath` on the first report or whenever any of them changes (or when asked); omit repeating unchanged metadata on subsequent wakeups of the same thread.
-4. **Decision / next step** (only when user input or a follow-up is needed).
+### Factual Integrity
+- **Ground every fact**: rewrite the presentation freely, but every metric, file change, error, and outcome must strictly come from the actual `decodex` result—never fabricate or overclaim.
+- **Push verification upstream**: whenever a task needs command checks or numeric proof, ask Codex in the prompt to run them and return the key evidence rather than running secondary checks yourself afterward.
 
 ### Document Output Policy
 - **Default**: report directly in the active chat session—**do not proactively create extra report files**.

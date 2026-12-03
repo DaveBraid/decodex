@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeCodex</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/preload.js"></script>
+  <script defer src="/markdown-it.min.js"></script>
+  <script defer src="/highlight.min.js"></script>
+  <script defer src="/webui-view.js"></script>
+  <script defer src="/media-view.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="icon-library" width="0" height="0" aria-hidden="true">
+    <symbol id="icon-bolt" viewBox="0 0 24 24"><path d="m13 2-8 12h6l-1 8 9-12h-6l1-8Z" /></symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="m13 6-6 6 6 6m-6-6h13" /></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5" /><path d="m15 15 4 4" /></symbol>
+    <symbol id="icon-send" viewBox="0 0 24 24"><path d="M12 18V6m-5 5 5-5 5 5" /></symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" /></symbol>
+    <symbol id="icon-latest" viewBox="0 0 24 24"><path d="M12 5v12m-5-5 5 5 5-5" /></symbol>
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+    <symbol id="icon-edit" viewBox="0 0 24 24"><path d="m14 6 4 4m-12 8 4-1 9-9a2.8 2.8 0 0 0-4-4l-9 9-1 5Z" /></symbol>
+    <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" /></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
+    <symbol id="icon-book" viewBox="0 0 24 24"><path d="M6 4h12v16H6a2 2 0 0 1 0-4h12M4 18V6a2 2 0 0 1 2-2m2 4h6" /></symbol>
+    <symbol id="icon-terminal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m7 9 3 3-3 3m6 0h4" /></symbol>
+    <symbol id="icon-function" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14" /></symbol>
+    <symbol id="icon-flask" viewBox="0 0 24 24"><path d="M9 4h6m-5 0v7l-5 7a1 1 0 0 0 1 2h12a1 1 0 0 0 1-2l-5-7V4m-6 11h8" /></symbol>
+    <symbol id="icon-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M4 12h16m-8-8a14 14 0 0 0 0 16 14 14 0 0 0 0-16Z" /></symbol>
+    <symbol id="icon-wrench" viewBox="0 0 24 24"><path d="M20 7l-4 4-3-3 4-4a5 5 0 0 0-6 6L4 17l3 3 7-7a5 5 0 0 0 6-6Z" /></symbol>
+    <symbol id="icon-plant" viewBox="0 0 24 24"><path d="M12 20v-7m0 0c-5 0-7-3-7-7 4 0 7 2 7 7Zm0 3c0-5 3-7 7-7 0 4-2 7-7 7Z" /></symbol>
+    <symbol id="icon-file" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h6m-12 5h8m-8 3h6" /></symbol>
+    <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="m4 17 5-5 4 4 3-3 5 5" /><circle cx="15.5" cy="9" r="1" /></symbol>
+    <symbol id="icon-video" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3" /><path d="m10 9 5 3-5 3Z" /></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" /></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+    <symbol id="icon-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+  </svg>
+  <main id="app" class="app-shell" data-view="overview">
+    <aside id="overview" class="sidebar" aria-label="多机总控">
+      <header class="window-brand">
+        <img src="/assets/logo.svg" alt="" width="22" height="22">
+        <h1>DeCodex</h1>
+        <span id="hostTotals" class="muted numeric" aria-live="polite">正在连接</span>
+      </header>
+      <div class="sidebar-top">
+        <label class="sidebar-row search-box">
+          <svg class="icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+          <span class="sr-only">搜索线程</span>
+          <input id="search" type="search" placeholder="搜索线程、项目或主机">
+        </label>
+        <div id="hosts" class="host-filters" role="group" aria-label="按主机筛选"></div>
+      </div>
+      <div id="overviewNotice"></div>
+      <nav id="threads" class="thread-list" aria-label="线程列表" aria-busy="true">
+        <p class="empty">读取线程快照…</p>
+      </nav>
+    </aside>
+
+    <section id="detail" class="conversation-shell" aria-label="线程详情">
+      <div id="unselected" class="empty-state">选择一个线程，查看实时进展和历史。</div>
+      <div id="threadView" class="thread-view" hidden>
+        <header class="thread-header">
+          <button id="back" class="back-button" type="button" aria-label="返回线程列表" title="返回线程列表">
+            <svg class="icon" aria-hidden="true"><use href="#icon-back"></use></svg>
+          </button>
+          <div class="thread-identity">
+            <h2 id="threadTitle" tabindex="-1"></h2>
+            <div id="threadMeta" class="mono muted"></div>
+          </div>
+          <span id="threadStatus" class="badge"></span>
+        </header>
+        <div id="tabs" class="tabs" role="tablist" aria-label="线程视图">
+          <button id="tab-stream" aria-controls="content" type="button" data-tab="stream" role="tab" aria-selected="true">实时流</button>
+          <button id="tab-diff" aria-controls="content" type="button" data-tab="diff" role="tab" aria-selected="false" tabindex="-1">变更 Diff</button>
+          <button id="tab-queue" aria-controls="content" type="button" data-tab="queue" role="tab" aria-selected="false" tabindex="-1">队列</button>
+          <span id="transport" class="muted" role="status"></span>
+        </div>
+        <div id="notices" aria-live="polite"></div>
+        <div class="view-body">
+          <div id="content" class="conversation" role="tabpanel" aria-labelledby="tab-stream" tabindex="0"></div>
+          <button id="jump" class="jump" type="button" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#icon-latest"></use></svg>回到最新
+          </button>
+        </div>
+        <div class="composer-dock">
+          <form id="composer" class="composer">
+            <label class="sr-only" for="prompt">给当前 Codex 线程发消息</label>
+            <textarea id="prompt" rows="2" maxlength="65536" placeholder="给 Codex 发消息…"></textarea>
+            <div class="composer-footer">
+              <div class="composer-left">
+                <div class="speed-control">
+                  <button id="fast" class="speed-button" type="button" aria-controls="fastOptions" aria-expanded="false"
+                          aria-pressed="false" data-mode="off" aria-label="速度：关闭" title="速度：关闭">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-bolt"></use></svg>
+                  </button>
+                  <div id="fastOptions" class="speed-menu" role="group" aria-label="速度设置" hidden>
+                    <button id="defaultFast" type="button">开启线程默认</button>
+                    <label for="once">下回合
+                      <select id="once">
+                        <option value="">沿用线程默认</option>
+                        <option value="priority">仅下回合加速</option>
+                        <option value="default">仅下回合标准</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <span id="composerModel" class="composer-model mono muted"></span>
+              </div>
+              <div class="composer-right">
+                <button id="stop" type="button" class="stop" title="停止当前回合" aria-label="停止" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#icon-stop"></use></svg>
+                </button>
+                <button id="queue" type="button">排队</button>
+                <button id="send" type="submit" class="primary"><span id="sendLabel">发送</span>
+                  <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg>
+                </button>
+              </div>
+            </div>
+            <p id="notice" class="control-notice" role="status" hidden></p>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+  <p id="mediaStatus" class="media-feedback" role="status"></p>
+  <dialog id="mediaLightbox" aria-labelledby="mediaLightboxTitle">
+    <div class="media-lightbox-header">
+      <h2 id="mediaLightboxTitle"></h2>
+      <button type="button" data-lightbox="download" aria-label="下载图片" title="下载图片"><svg class="icon" aria-hidden="true"><use href="#icon-download"></use></svg></button>
+      <button type="button" data-lightbox="close" aria-label="关闭大图" title="关闭大图"><svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+    </div>
+    <div class="media-lightbox-stage"><img id="mediaFullImage" alt=""></div>
+    <div class="media-lightbox-tools">
+      <span id="mediaLightboxStatus" role="status"></span>
+      <button type="button" data-lightbox="zoom-out" aria-label="缩小"><svg class="icon" aria-hidden="true"><use href="#icon-minus"></use></svg></button>
+      <span id="mediaZoomLabel" class="numeric">100%</span>
+      <button type="button" data-lightbox="zoom-in" aria-label="放大"><svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg></button>
+    </div>
+  </dialog>
+  <dialog id="projectDialog" aria-labelledby="projectDialogTitle">
+    <form id="projectForm" class="project-form">
+      <h2 id="projectDialogTitle">新建项目</h2>
+      <p id="projectDeleteCopy" hidden></p>
+      <fieldset id="projectFields">
+        <label id="projectHostField">主机<select id="projectHost" aria-label="主机"></select></label>
+        <label id="projectPathField">目录<input id="projectPath" list="projectPaths" placeholder="/workspace/project" maxlength="4096" required></label>
+        <datalist id="projectPaths"></datalist>
+        <p id="projectLocation" class="mono muted" hidden></p>
+        <label>项目标题<input id="projectTitle" maxlength="160" required></label>
+        <div id="projectIcons" class="project-icon-picker" role="group" aria-label="项目图标"></div>
+        <label>自定义图标<input id="projectCustom" maxlength="48" placeholder="例如 🧪 或 ✦" autocomplete="off"></label>
+      </fieldset>
+      <p id="projectError" role="alert" hidden></p>
+      <div class="project-form-actions">
+        <button type="button" id="projectCancel">取消</button>
+        <button type="submit" id="projectSave">保存</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

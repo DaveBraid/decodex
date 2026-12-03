@@ -1,4 +1,4 @@
-# DeCodex
+# DeCodex 2.0
 
 > **解码 Codex**：用你顺手的对话式 Agent（如 Antigravity、Claude Code 等）作为 GPT/Codex 的**人话转译层、低 Token 调度层与统一沟通入口**。
 
@@ -33,7 +33,9 @@ GPT / Codex 非常适合承担真正繁重的工程与实验执行（改代码�
 ```mermaid
 flowchart LR
     U["你"] <-->|"自然语言讨论 / 拍板 / 随时插话"| A["总控与转译 Agent<br/>(Antigravity / Claude Code / ...)"]
+    U <-->|"实时线程、文件及项目"| P["Antigravity Sidecar"]
     A -->|"单入口 CLI"| D["decodex"]
+    P -->|"复用 app-server 传输"| D
     D <-->|"Unix WebSocket"| LD["本机 codex app-server daemon"]
     D <-->|"SSH + codex app-server proxy"| RD["远端 codex app-server daemon<br/>(本机合盖不中断)"]
     LD <--> APP["Codex / ChatGPT Desktop App<br/>(按需打开，天然同源)"]
@@ -46,6 +48,7 @@ flowchart LR
 - Python 3.9+
 - Codex CLI（建议 `0.169+`，或 macOS ChatGPT.app 内置 Codex CLI）
 - 如需调度远端工作站：本机 `~/.ssh/config` 配好免密 SSH 别名，且远端已安装并登录 `codex`
+- 使用 Sidecar 通过 SSH 读取媒体和文件时，远端还需安装 `python3`。
 
 ### 安装
 
@@ -65,11 +68,47 @@ decodex doctor --hosts local,my-gpu-box
 
 ### 安装配套 Agent Skill（可选）
 
+[公开版 Skill](skills/decodex/SKILL.md) 要求外层 Agent 在派活时交代目标与范围、只读边界、验收口径和回传依据，由 Codex 完成摸底与自检。外层会话接近 100k 上下文时，提醒用户运行 `/compact` 或在新会话中用 `decodex watch` 接管原线程。
+
 可将仓库内已脱敏的通用版 `skills/decodex` 放入你的 Agent Skills 目录（或通过你的 Skill 管理工具安装）：
 
 ```bash
 cp -r skills/decodex ~/.gemini/config/skills/decodex
 ```
+
+## Antigravity Sidecar
+
+**DeCodex** 基于 MIT 许可的 [Codex WebUI](https://github.com/lezi-fun/codex-webui)
+打造原生 Antigravity 2.37 多机面板。面板直连本机和 SSH 主机现有的 Codex daemon，
+额外 Gemini Token 消耗为零。发送、引导和排队触发的推理按 Codex 计量。
+
+1. 在仓库中运行 `bash install.sh --sidecar`，安装到独立插件目录
+   `~/.gemini/config/plugins/decodex-panel`。
+2. 在 Antigravity 的 **Customizations → Installed** 启用 **DeCodex**。宿主如有
+   单独的 Sidecar 开关，一并启用。新目录尚未显示时重新启动 Antigravity。
+3. 在对话右侧的 **+** 菜单打开 **DeCodex**。支持该入口的宿主也可从左侧
+   **Plugins** 打开全页视图。更新时重跑安装命令即可。
+
+- **多机总控。** 支持搜索和按主机筛选，范围为本机与 Codex 登记的 SSH 主机。
+  「最近」将运行中线程置顶，默认再显示四条空闲线程。自动过滤内部 Guardian review 子线程。
+  窄屏用返回箭头回到列表，达到 760 CSS px 时展开双栏。
+- **原生项目双向同步。** 按主机和最接近的项目根目录归类线程。面板读取 Codex 项目目录，
+  新增、改名、换图标和移除均写回原生 SQLite 或原子更新 JSON。移除项目条目会保留目录和对话。
+  若 Codex Desktop 已打开，重启应用可重新读取项目设置。
+- **实时会话控制。** 支持实时流、统一 Diff 和原生队列。运行中可点「引导」调整当前任务，
+  或按方形「停止」图标中断。闪电 Fast 默认关闭，daemon 确认生效后才点亮。
+  审批、Guardian 拦截和提问在面板中仅作只读标注，由用户在主对话中处理。
+- **媒体与文件。** 消息图片滚入可视区后加载，可放大查看。本机视频直接播放，SSH 视频点击加载，
+  两者均可拖动进度。普通文件交给系统浏览器下载。读取范围为会话工作目录或该会话明确引用的文件，
+  凭据路径始终屏蔽。SSH 文件缓存在 `~/.decodex/cache/media`，离线仍可读取已缓存副本。
+  所有主机共用 500 MiB 缓存，单图上限 20 MiB，视频或普通文件上限 200 MiB。
+
+依赖及许可见[插件第三方声明](plugins/decodex-panel/THIRD_PARTY_NOTICES.md)。
+
+独立预览可运行
+`python3 -B plugins/decodex-panel/sidecars/decodex_panel/main.py --preview --local-only`，
+打开终端输出的完整地址。原生面板将快照存放在宿主分配的 Sidecar 数据目录，断线
+后从 Codex 补齐持久历史和仍有效的请求。断线期间未保存的增量可能缺失。
 
 ## 常用命令
 

@@ -39,7 +39,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -336,8 +338,15 @@ class RawStream:
 
 class UnixSocketStream(RawStream):
     def __init__(self, sock_path: Path):
+        '''
+        打开 daemon 的 Unix socket。连接失败时立即释放本次句柄。
+        '''
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(str(sock_path))
+        try:
+            self.sock.connect(str(sock_path))
+        except OSError:
+            self.sock.close()
+            raise
 
     def read_some(self, n: int, timeout: Optional[float] = None) -> bytes:
         r, _, _ = select.select([self.sock], [], [], timeout)
@@ -352,6 +361,13 @@ class UnixSocketStream(RawStream):
         self.sock.sendall(data)
 
     def close(self) -> None:
+        '''
+        唤醒阻塞的读取并释放本机 socket。
+        '''
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.sock.close()
         except Exception:
@@ -359,12 +375,22 @@ class UnixSocketStream(RawStream):
 
 
 class SSHProxyStream(RawStream):
-    def __init__(self, host: str):
+    def __init__(self, host: str, *, start_daemon: bool = True):
+        '''
+        为指定主机启动 SSH proxy。CLI 默认尝试启动 daemon，面板只连接已有服务。
+        '''
         remote_cmd = (
             f"{REMOTE_PATH_SETUP}; "
             "codex app-server daemon version >/dev/null 2>&1 || codex app-server daemon start >/dev/null 2>&1; "
             "exec codex app-server proxy"
         )
+        if not start_daemon:
+            # 面板探测已有 daemon，优先使用与 Desktop 共享的托管版本。
+            remote_cmd = (
+                'if [ -x "$HOME/.codex/packages/app-server-daemon/current/bin/codex" ]; then '
+                'exec "$HOME/.codex/packages/app-server-daemon/current/bin/codex" app-server proxy; fi; '
+                f"{REMOTE_PATH_SETUP}; exec codex app-server proxy"
+            )
         self.proc = subprocess.Popen(
             [
                 "ssh",
@@ -389,6 +415,22 @@ class SSHProxyStream(RawStream):
         self._out_fd = self.proc.stdout.fileno()
         self._in = self.proc.stdin
         self._err = self.proc.stderr
+        self._stderr_tail = b""
+        if not start_daemon and self._err is not None:
+            threading.Thread(target=self._drain_stderr, args=(self._err,), daemon=True).start()
+            self._err = None
+
+    def _drain_stderr(self, stream) -> None:
+        '''
+        持续排空 SSH 诊断管道，只保留最近 4 KiB。
+        输入 stderr 流，无返回值。
+        '''
+        with stream:
+            try:
+                while chunk := stream.read(4096):
+                    self._stderr_tail = (self._stderr_tail + chunk)[-4096:]
+            except OSError:
+                pass
 
     def read_some(self, n: int, timeout: Optional[float] = None) -> bytes:
         r, _, _ = select.select([self._out_fd], [], [], timeout)
@@ -396,7 +438,7 @@ class SSHProxyStream(RawStream):
             raise TimeoutError("read timeout")
         data = os.read(self._out_fd, n)
         if not data:
-            err_msg = ""
+            err_msg = self._stderr_tail.decode("utf-8", errors="replace").strip()
             if self._err is not None:
                 try:
                     rr, _, _ = select.select([self._err.fileno()], [], [], 0.1)
@@ -408,13 +450,24 @@ class SSHProxyStream(RawStream):
         return data
 
     def write_all(self, data: bytes) -> None:
+        '''
+        循环写入完整的 WebSocket 帧，再刷新 SSH stdin。
+        '''
         try:
-            self._in.write(data)
+            remaining = memoryview(data)
+            while remaining:
+                written = self._in.write(remaining)
+                if not written:
+                    raise BrokenPipeError("SSH proxy stdin unavailable")
+                remaining = remaining[written:]
             self._in.flush()
         except BrokenPipeError as e:
             raise ConnectionClosed("SSH proxy stdin closed") from e
 
     def close(self) -> None:
+        '''
+        结束本次 SSH 子进程，回收进程与管道。
+        '''
         try:
             if self.proc.poll() is None:
                 self.proc.terminate()
@@ -422,23 +475,37 @@ class SSHProxyStream(RawStream):
                     self.proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+                    self.proc.wait()
         except Exception:
             pass
+        finally:
+            for pipe in (self.proc.stdin, self.proc.stdout, self._err):
+                if pipe is not None:
+                    pipe.close()
 
 
 class AppServerClient:
-    def __init__(self, host: str):
+    def __init__(self, host: str, *, start_daemon: bool = True):
+        '''
+        选择本机或 SSH 传输，完成 WebSocket 和 RPC 握手。
+        '''
         self.host = host
         self._buf = bytearray()
         self._next_id = 1
+        self._write_lock = threading.Lock()
         self._queued_messages: List[Dict[str, Any]] = []
         if host == "local":
-            ensure_local_daemon()
+            if start_daemon:
+                ensure_local_daemon()
             self.stream: RawStream = UnixSocketStream(LOCAL_SOCK)
         else:
-            self.stream = SSHProxyStream(host)
-        self._ws_handshake()
-        self._rpc_initialize()
+            self.stream = SSHProxyStream(host, start_daemon=start_daemon)
+        try:
+            self._ws_handshake()
+            self.info = self._rpc_initialize()
+        except Exception:
+            self.close()
+            raise
 
     def _read_exact(self, n: int, timeout: Optional[float] = None) -> bytes:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -489,7 +556,9 @@ class AppServerClient:
             header.append(0x80 | 127)
             header.extend(struct.pack("!Q", n))
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.stream.write_all(bytes(header) + mask + masked)
+        # 接收线程应答 Ping 时也必须完整发送一帧。
+        with self._write_lock:
+            self.stream.write_all(bytes(header) + mask + masked)
 
     def send_json(self, obj: Dict[str, Any]) -> None:
         self._send_ws_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
@@ -556,16 +625,20 @@ class AppServerClient:
             msg["params"] = params
         self.send_json(msg)
 
-    def _rpc_initialize(self) -> None:
-        self.request(
+    def _rpc_initialize(self) -> Dict[str, Any]:
+        '''
+        初始化协议并返回服务端版本等会话信息。
+        '''
+        info = self.request(
             "initialize",
             {
-                "clientInfo": {"name": "decodex", "version": "1.0.0"},
+                "clientInfo": {"name": "decodex", "version": "2.0.0"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout=15.0,
         )
         self.notify("initialized")
+        return info or {}
 
     def close(self) -> None:
         self.stream.close()
@@ -700,6 +773,50 @@ def build_envelope(
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def guardian_cache_lock(directory: Path):
+    '''
+    串行写入或删除同一线程的 Guardian 缓存，避免覆盖并发到达的新拦截。
+    '''
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def clear_guardian_pending(directory: Path, host: str, turn_id=None, *, approved=None) -> None:
+    '''
+    清理指定回合或刚获批的拦截。成功回执供只读 Sidecar 按 reviewId 对账。
+    '''
+    path = directory / "pending_guardian.json"
+    if not approved and (not turn_id or not path.is_file()):
+        return
+    with guardian_cache_lock(directory):
+        if approved:
+            params = approved.get("params") or {}
+            review = params.get("reviewId")
+            if review:
+                receipt = directory / "guardian_approvals.json"
+                try:
+                    entries = json.loads(receipt.read_text(encoding="utf-8"))
+                except (FileNotFoundError, ValueError):
+                    entries = []
+                entries = entries if isinstance(entries, list) else []
+                entries.append({"host": host, "reviewId": review, "turnId": params.get("turnId")})
+                save_json(receipt, entries[-32:])
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return
+        if not isinstance(current, dict) or current.get("host", host) != host:
+            return
+        same_turn = turn_id and (current.get("params") or {}).get("turnId") == turn_id
+        if current == approved or same_turn:
+            path.unlink(missing_ok=True)
+
+
 def watch_thread(
     client: AppServerClient,
     thread_id: str,
@@ -752,6 +869,7 @@ def watch_thread(
                     )
 
             if lt_status in ("completed", "failed", "interrupted"):
+                clear_guardian_pending(cdir, client.host, lt_id)
                 last_item_id, last_text = extract_latest_agent_message([latest_turn])
                 if from_item_id is None or last_item_id != from_item_id:
                     ev = "TURN_DONE" if lt_status == "completed" else "FAILED"
@@ -837,6 +955,9 @@ def watch_thread(
             current_turn_id = turn.get("id") or params.get("turnId") or current_turn_id
             continue
 
+        if method == "thread/status/changed" and (params.get("status") or {}).get("type") == "idle":
+            clear_guardian_pending(cdir, client.host, current_turn_id)
+
         if method in ("item/tool/requestUserInput", "mcpServer/elicitation/request"):
             req_id = msg.get("id")
             is_blocking = params.get("isBlocking", True)
@@ -886,7 +1007,9 @@ def watch_thread(
                         ensure_ascii=False,
                     )
             if is_denied:
-                save_json(cdir / "pending_guardian.json", {"method": method, "rpcId": msg.get("id"), "params": params})
+                with guardian_cache_lock(cdir):
+                    save_json(cdir / "pending_guardian.json", {"host": client.host, "method": method, "rpcId": msg.get("id"),
+                                                             "params": {**params, "turnId": params.get("turnId") or current_turn_id}})
                 return build_envelope(
                     "GUARDIAN_DENIED",
                     client.host,
@@ -935,6 +1058,7 @@ def watch_thread(
         if method == "turn/completed":
             turn = params.get("turn") or {}
             t_id = turn.get("id") or current_turn_id
+            clear_guardian_pending(cdir, client.host, t_id)
             status = (turn.get("status") or "completed").lower()
             if not last_agent_text:
                 lt_item_id, lt_text = extract_latest_agent_message([turn])
@@ -1482,6 +1606,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
             "thread/approveGuardianDeniedAction",
             {"threadId": args.thread, "event": guardian_event},
         )
+        clear_guardian_pending(cdir, args.host, approved=pending)
 
         turn_id = None
         continue_mode = "none"
