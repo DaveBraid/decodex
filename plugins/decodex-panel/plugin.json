@@ -3,5 +3,5 @@
   "displayName": "DeCodex",
   "description": "A live, multi-host control panel for your existing Codex threads.",
   "logo": "assets/logo.svg",
-  "version": "2.0.0"
+  "version": "2.0.1"
 }

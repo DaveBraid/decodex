@@ -36,8 +36,11 @@ class SidecarTests(unittest.TestCase):
         '''
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        cache = patch.dict(CORE, {"DECODEX_HOME": root / "decodex"})
+        cache.start()
+        self.addCleanup(cache.stop)
         with patch("dashboard.discover_hosts", return_value={"local": False}):
-            root = Path(directory.name)
             self.board = Dashboard(root, local_only=True, project_store=ProjectStore(root / ".codex-global-state.json"),
                                    media=MediaStore(root / "media"))
         self.addCleanup(self.board.close)
@@ -223,6 +226,116 @@ class SidecarTests(unittest.TestCase):
         self.event("thread/status/changed", {"status": {"type": "idle"}})
         self.assertFalse(self.board.rows[("local", "thread")]["waiting"])
 
+    def test_guardian_dismisses_on_same_turn_progress(self):
+        '''
+        实时推进后立即清除拦截和旧等待标记，重放旧拒绝不会再挂红点。
+        '''
+        review = "item/autoApprovalReview/completed"
+        cases = (
+            ("item/started", {"item": {"id": "steered", "type": "userMessage", "content": []}}),
+            ("item/completed", {"item": {"id": "steered", "type": "userMessage", "content": []}}),
+            ("item/started", {"item": {"id": "new-command", "type": "commandExecution", "status": "inProgress"}}),
+            (review, {"reviewId": "retry", "targetItemId": "blocked-command", "review": {"status": "approved"}}),
+            (review, {"reviewId": "retry", "review": {"status": "approved"}}),
+            ("turn/started", {"turn": {"id": "turn", "status": "inProgress"}}),
+        )
+        for index, (method, params) in enumerate(cases):
+            with self.subTest(method=method, approval=params.get("review")):
+                tid = f"thread-{index}"
+                self.event("turn/started", {"threadId": tid, "turn": {"id": "turn", "status": "inProgress"}})
+                self.event("thread/status/changed", {"threadId": tid, "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}})
+                denial = {"threadId": tid, "reviewId": "review", "targetItemId": "blocked-command", "review": {"status": "denied"}}
+                self.event(review, denial)
+                before = self.board.cursor
+                self.event(method, {"threadId": tid, **params})
+                detail = self.board.detail("local", tid)
+                self.assertFalse(detail["thread"]["guardian"])
+                self.assertFalse(detail["thread"]["waiting"])
+                self.assertEqual(detail["thread"]["status"], {"type": "active", "activeFlags": []})
+                self.assertEqual(detail["thread"]["turnId"], "turn")
+                self.assertNotIn("guardian:review", detail["view"]["notices"])
+                events = self.board.since(self.board.stream, before, 0)["events"]
+                self.assertTrue(any(row["kind"] == "notice" and row["notice"] is None for row in events))
+                self.event(review, denial)
+                self.assertFalse(self.board.detail("local", tid)["thread"]["guardian"])
+                self.event(review, {**denial, "reviewId": "new-denial"})
+                self.assertTrue(self.board.detail("local", tid)["thread"]["guardian"])
+
+    def test_waiting_guardian_ignores_old_items_and_preserves_manual_requests(self):
+        '''
+        被拦项本身、旧回合、解释文本及无关审批都不解除真实阻塞。
+        '''
+        review = "item/autoApprovalReview/completed"
+        started = {"turn": {"id": "turn", "status": "inProgress", "startedAt": 100}}
+        self.event("turn/started", started)
+        initial = {"item": {"id": "original-input", "type": "userMessage", "content": []}}
+        self.event("item/started", initial)
+        self.event("thread/status/changed", {"status": {"type": "active", "activeFlags": ["waitingOnApproval", "waitingOnUserInput"]}})
+        self.event(review, {"reviewId": "review", "targetItemId": "blocked", "review": {"status": "denied"}})
+        self.event("item/completed", initial)
+        self.event("turn/started", started)
+        self.event("item/started", {"item": {"id": "blocked", "type": "commandExecution", "status": "inProgress"}})
+        self.event("item/started", {"turnId": "old", "item": {"id": "old-command", "type": "commandExecution"}})
+        self.event("item/completed", {"item": {"id": "explanation", "type": "agentMessage", "text": "Action blocked"}})
+        self.event(review, {"reviewId": "unrelated", "targetItemId": "other", "review": {"status": "approved"}})
+        self.board.reconcile_guardian_approvals()
+        self.assertTrue(self.board.detail("local", "thread")["thread"]["guardian"])
+        self.event("item/commandExecution/requestApproval", {"command": "inspect"}, 7)
+        self.event("item/tool/requestUserInput", {"questions": [{"question": "Proceed?"}]}, 8)
+        self.event("item/completed", {"item": {"id": "follow-up", "type": "userMessage", "content": []}})
+        detail = self.board.detail("local", "thread")
+        self.assertFalse(detail["thread"]["guardian"])
+        self.assertTrue(detail["thread"]["waiting"])
+        self.assertEqual(set(detail["view"]["notices"]), {"request:7", "request:8"})
+
+    def test_guardian_cache_disappearance_requires_matching_pending_and_active_turn(self):
+        '''
+        仅曾匹配的缓存确认删除后，活跃回合才能依靠 CLI 缓存消退拦截。
+        '''
+        self.board.update_host("local", state="online")
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        method = "item/autoApprovalReview/completed"
+        denial = {"reviewId": "review", "review": {"status": "denied"}}
+        self.event(method, denial)
+        self.board.reconcile_guardian_approvals()
+        self.assertTrue(self.board.detail("local", "thread")["thread"]["guardian"])
+        directory = CORE["DECODEX_HOME"] / "threads" / "thread"
+        directory.mkdir(parents=True)
+        pending = directory / "pending_guardian.json"
+        pending.write_text(json.dumps({"host": "local", "method": method, "params": {"turnId": "turn", **denial}}))
+        self.board.reconcile_guardian_approvals()
+        self.assertTrue(self.board.detail("local", "thread")["view"]["notices"]["guardian:review"]["cliPending"])
+        pending.write_text("null")
+        self.board.reconcile_guardian_approvals()
+        self.assertTrue(self.board.detail("local", "thread")["thread"]["guardian"])
+        pending.unlink()
+        self.board.update_host("local", state="offline")
+        self.board.reconcile_guardian_approvals()
+        self.assertTrue(self.board.detail("local", "thread")["thread"]["guardian"])
+        self.board.update_host("local", state="online")
+        self.board.reconcile_guardian_approvals()
+        detail = self.board.detail("local", "thread")
+        self.assertEqual(detail["thread"]["status"]["type"], "active")
+        self.assertFalse(detail["thread"]["waiting"])
+        self.assertFalse(detail["view"]["notices"])
+
+    def test_active_history_requires_progress_after_the_guardian_target(self):
+        '''
+        重连时不能用回合开头的输入或拒绝项的退出结果清理提示。
+        '''
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        self.event("item/autoApprovalReview/completed", {"reviewId": "review", "targetItemId": "blocked",
+                                                        "review": {"status": "denied"}})
+        items = [{"id": "initial", "type": "userMessage", "content": []},
+                 {"id": "blocked", "type": "commandExecution", "status": "declined"}]
+        self.board.replace_history("local", "thread", [{"id": "turn", "status": "inProgress", "items": items}],
+                                   None, self.board.cursor, False)
+        self.assertTrue(self.board.detail("local", "thread")["thread"]["guardian"])
+        items.append({"id": "later", "type": "commandExecution", "status": "completed"})
+        self.board.replace_history("local", "thread", [{"id": "turn", "status": "inProgress", "items": items}],
+                                   None, self.board.cursor, False)
+        self.assertFalse(self.board.detail("local", "thread")["thread"]["guardian"])
+
     def test_reasoning_history_and_live_deltas_keep_readable_text(self):
         '''
         回读兼容字符串和文本对象，空完成事件保留已收到的增量。
@@ -309,6 +422,49 @@ class GuardianCliTests(unittest.TestCase):
                     self.assertEqual(watch(wire, "thread", expected_turn_id="turn",
                                            already_subscribed=mode != "catchup")["event"], "TURN_DONE")
                     self.assertFalse(self.file.exists())
+
+    def test_steer_only_retires_the_previous_auto_review_cache(self):
+        '''
+        同回合引导成功后清理旧缓存。人工请求、其他主机和并发的新拦截仍保留。
+        '''
+        steer = CORE["cmd_steer"]
+        args = SimpleNamespace(thread="thread", host="local", prompt="Continue", prompt_file=None,
+                               model=None, effort=None, service_tier=None, turn_service_tier=None, watch=False)
+        directory = self.directory / "threads" / "thread"
+        directory.mkdir(parents=True)
+        path = directory / "pending_guardian.json"
+        pending = {**self.pending, "host": "local"}
+        active = {"thread": {"turns": [{"id": "turn", "status": "inProgress", "items": []}]}}
+        for label, current in (("cleared", pending),
+                               ("manual", {**pending, "method": "item/commandExecution/requestApproval"}),
+                               ("different-host", {**pending, "host": "other"}), ("race", pending)):
+            with self.subTest(label=label):
+                path.write_text(json.dumps(current))
+                fresh = {**pending, "params": {"turnId": "turn", "reviewId": "new"}}
+
+                def accepted(method, data):
+                    '''
+                    模拟 daemon 接收引导前后的缓存竞争，不创建真实会话。
+                    '''
+                    if method == "thread/resume":
+                        return {}
+                    if method == "thread/read":
+                        return active
+                    self.assertEqual(method, "turn/steer")
+                    if label == "race":
+                        path.write_text(json.dumps(fresh))
+                    return {"turnId": "turn"}
+
+                fake = Mock()
+                fake.request.side_effect = accepted
+                with patch.dict(steer.__globals__, DECODEX_HOME=self.directory, AppServerClient=lambda _: fake,
+                                record_service_tiers=Mock(return_value={}), emit_json=Mock()):
+                    steer(args)
+                if label == "cleared":
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(json.loads(path.read_text()), fresh if label == "race" else current)
+                self.assertFalse((directory / "guardian_approvals.json").exists())
 
 
 class HostDiscoveryTests(unittest.TestCase):
@@ -903,6 +1059,19 @@ class MediaTests(unittest.TestCase):
 
 
 class ViewTests(unittest.TestCase):
+    def test_notice_layout_keeps_long_commands_inside_their_own_scroller(self):
+        '''
+        提示区占据独立的 flex 高度，命令块的长行与多行内容留在卡内。
+        '''
+        css = (PANEL / "style.css").read_text(encoding="utf-8")
+        group = re.search(r"#notices\s*\{([^}]+)\}", css)[1]
+        block = re.search(r"^\.callout pre\s*\{([^}]+)\}", css, re.M)[1]
+        self.assertRegex(group, r"flex-shrink:\s*0\b")
+        self.assertIn("max-height:", group)
+        self.assertIn("max-height:", block)
+        self.assertIn("overflow-y: auto", block)
+        self.assertIn("overflow-wrap: anywhere", block)
+
     def run_view(self, checks):
         '''
         在 Node 中运行实际前端工具函数，避免复制业务逻辑到测试。

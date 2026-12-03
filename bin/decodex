@@ -632,7 +632,7 @@ class AppServerClient:
         info = self.request(
             "initialize",
             {
-                "clientInfo": {"name": "decodex", "version": "2.0.0"},
+                "clientInfo": {"name": "decodex", "version": "2.0.1"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout=15.0,
@@ -786,12 +786,12 @@ def guardian_cache_lock(directory: Path):
         os.close(fd)
 
 
-def clear_guardian_pending(directory: Path, host: str, turn_id=None, *, approved=None) -> None:
+def clear_guardian_pending(directory: Path, host: str, turn_id=None, *, approved=None, superseded=None) -> None:
     '''
-    清理指定回合或刚获批的拦截。成功回执供只读 Sidecar 按 reviewId 对账。
+    清理已结束回合、刚获批或继续执行前读取的同一条拦截。仅审批成功写放行回执。
     '''
     path = directory / "pending_guardian.json"
-    if not approved and (not turn_id or not path.is_file()):
+    if not approved and (not (turn_id or superseded) or not path.is_file()):
         return
     with guardian_cache_lock(directory):
         if approved:
@@ -813,7 +813,7 @@ def clear_guardian_pending(directory: Path, host: str, turn_id=None, *, approved
         if not isinstance(current, dict) or current.get("host", host) != host:
             return
         same_turn = turn_id and (current.get("params") or {}).get("turnId") == turn_id
-        if current == approved or same_turn:
+        if current == approved or current == superseded or same_turn:
             path.unlink(missing_ok=True)
 
 
@@ -1418,6 +1418,12 @@ def cmd_steer(args: argparse.Namespace) -> None:
         model_note = None
 
         if active_turn_id:
+            pending_dir = DECODEX_HOME / "threads" / args.thread
+            try:
+                pending = json.loads((pending_dir / "pending_guardian.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pending = None
+            params = pending.get("params") if isinstance(pending, dict) else None
             try:
                 steer_res = client.request(
                     "turn/steer",
@@ -1435,6 +1441,15 @@ def cmd_steer(args: argparse.Namespace) -> None:
                 turn_res = client.request("turn/start", turn_start_params)
                 turn_id = (turn_res.get("turn") or {}).get("id")
                 mode_used = "turn/start(fallback)"
+            if (turn_id and isinstance(params, dict) and params.get("turnId") == active_turn_id
+                    and pending.get("host") == args.host and pending.get("method") in {
+                        "item/autoApprovalReview/completed", "autoApprovalReview/strictReviewRequired",
+                    }):
+                # 只退役发送前那条记录，后续并发拦截继续由 Guardian 处理。
+                try:
+                    clear_guardian_pending(pending_dir, args.host, superseded=pending)
+                except OSError:
+                    pass  # 缓存不可写不影响已经被 daemon 接收的引导。
         else:
             turn_res = client.request("turn/start", turn_start_params)
             turn_id = (turn_res.get("turn") or {}).get("id")

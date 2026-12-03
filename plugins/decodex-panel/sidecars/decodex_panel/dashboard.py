@@ -22,6 +22,8 @@ APPROVALS = {
     "item/permissions/requestApproval",
 }
 QUESTIONS = {"item/tool/requestUserInput", "mcpServer/elicitation/request"}
+EXECUTION_ITEMS = {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall"}
+GUARDIAN_REJECTIONS = {"denied", "timedout", "aborted"}
 DELTAS = {
     "item/agentMessage/delta": ("agentMessage", "text", None),
     "item/reasoning/summaryTextDelta": ("reasoning", "summary", "summaryIndex"),
@@ -264,13 +266,18 @@ class Dashboard:
         合并频繁变化后保存快照，并在后台更新主机发现。
         '''
         saved_cursor = -1
+        next_save = time.monotonic() + 4
         next_scan = time.monotonic() + 30
-        while not self.stopped.wait(4):
-            if time.monotonic() >= next_scan:
-                self.discover()
-                next_scan = time.monotonic() + 30
-            self.refresh_projects()
+        while not self.stopped.wait(1):
             self.reconcile_guardian_approvals()
+            now = time.monotonic()
+            if now < next_save:
+                continue
+            next_save = now + 4
+            if now >= next_scan:
+                self.discover()
+                next_scan = now + 30
+            self.refresh_projects()
             with self.cond:
                 current = self.cursor
             if current != saved_cursor:
@@ -485,6 +492,8 @@ class Dashboard:
                 latest = turns[-1] if turns else {}
                 row = self.rows.get(key, {})
                 stamp = latest.get("completedAt") or latest.get("startedAt") or 0
+                if active:
+                    self.reconcile_guardian_history(host, thread_id, active)
                 if not active and latest.get("status") in TERMINAL:
                     self.clear_pending_notices(host, thread_id, latest["id"])
                     self.row(host, thread_id, lastTurnStatus=latest["status"])
@@ -542,38 +551,154 @@ class Dashboard:
         if row.get("waiting") or row.get("guardian"):
             self.update_notice_flags(host, thread_id)
 
-    def guardian_receipts(self, host, thread_id):
+    def guardian_cache(self, thread_id, name):
         '''
-        仅读取 CLI 明确获批的回执，未放行的本地缓存不影响面板状态。
+        只读单个会话的 CLI 缓存。区分已确认不存在和暂时无法读取。
         '''
         if not thread_id or thread_id in {".", ".."} or Path(thread_id).name != thread_id:
-            return set()
-        path = CORE["DECODEX_HOME"] / "threads" / thread_id / "guardian_approvals.json"
+            return False
+        path = CORE["DECODEX_HOME"] / "threads" / thread_id / name
         try:
-            entries = json.loads(path.read_text(encoding="utf-8"))
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if value is not None else False
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
-            return set()
+            return False
+
+    def guardian_receipts(self, host, thread_id):
+        '''
+        返回 CLI 已确认放行的回合和审查 ID。
+        '''
+        entries = self.guardian_cache(thread_id, "guardian_approvals.json")
         if not isinstance(entries, list):
             return set()
         return {(entry.get("turnId"), entry["reviewId"]) for entry in entries if isinstance(entry, dict)
                 and entry.get("host") == host and isinstance(entry.get("reviewId"), str)
                 and (entry.get("turnId") is None or isinstance(entry["turnId"], str))}
 
+    def guardian_pending(self, host, thread_id):
+        '''
+        返回 CLI 缓存是否确认不存在，以及可与当前提示精确比对的回合、审查键。
+        '''
+        pending = self.guardian_cache(thread_id, "pending_guardian.json")
+        if isinstance(pending, dict) and pending.get("host") == host and pending.get("method") in {
+            "item/autoApprovalReview/completed", "autoApprovalReview/strictReviewRequired",
+        }:
+            params = pending.get("params")
+            if isinstance(params, dict):
+                return False, (params.get("turnId"), str(params.get("reviewId") or params.get("turnId")))
+        return pending is None, None
+
+    def guardian_cards(self, host, thread_id, turn_id):
+        '''
+        只选择同回合的 Guardian 卡，保留独立的人工审批和提问。
+        '''
+        cards = self.views.get((host, thread_id), {}).get("notices", {})
+        return [(key, card) for key, card in cards.items() if key.startswith("guardian:")
+                and card.get("turnId") == turn_id]
+
+    def dismiss_guardian(self, host, thread_id, key, card):
+        '''
+        消退单条 Guardian 卡，记住已处理的 reviewId，并移除属于旧卡的等待标记。
+        '''
+        view = self.views[(host, thread_id)]
+        review_id = key[9:]
+        if review_id in {"None", card.get("turnId")}:
+            review_id = card.get("reviewId")
+        if review_id:
+            resolved = view.setdefault("guardianResolved", [])
+            marker = [card.get("turnId"), review_id]
+            if marker not in resolved:
+                resolved.append(marker)
+                del resolved[:-32]
+        self.notice(host, thread_id, key, None)
+        row = self.rows.get((host, thread_id), {})
+        status = row.get("status") or {}
+        flags = status.get("activeFlags") or []
+        if (not row.get("guardian") and "waitingOnApproval" in flags
+                and not any(n["kind"] == "approval" for n in view["notices"].values())):
+            self.row(host, thread_id, status={**status, "activeFlags": [f for f in flags if f != "waitingOnApproval"]})
+            self.status_revision[(host, thread_id)] = self.cursor
+
+    def reconcile_guardian_history(self, host, thread_id, turn):
+        '''
+        重连补历史时只使用被拦项之后的实际执行或用户消息，避免误用回合旧消息。
+        '''
+        items = turn.get("items") or []
+        indices = {item["id"]: pos for pos, item in enumerate(items)}
+        for key, card in self.guardian_cards(host, thread_id, turn["id"]):
+            pos = indices.get(card.get("targetItemId"))
+            if pos is not None and any(
+                item.get("type") == "userMessage" or item.get("type") in EXECUTION_ITEMS
+                and item.get("status") in {"inProgress", "completed"} for item in items[pos + 1:]
+            ):
+                self.dismiss_guardian(host, thread_id, key, card)
+
     def reconcile_guardian_approvals(self):
         '''
-        消费 CLI 的成功回执，只移除同 host、thread、turn 和 review 的提示。
+        消费 CLI 的成功回执。仅当曾观察到同一条缓存且该回合仍在运行时，使用缓存删除作为恢复信号。
         '''
         with self.cond:
             candidates = [(h, t) for (h, t), row in self.rows.items() if row.get("guardian")]
         for host, thread_id in candidates:
-            receipts = self.guardian_receipts(host, thread_id)
-            if not receipts:
-                continue
             with self.cond:
                 cards = self.views.get((host, thread_id), {}).get("notices", {})
+                receipts = self.guardian_receipts(host, thread_id)
+                missing, pending = self.guardian_pending(host, thread_id)
+                row = self.rows.get((host, thread_id), {})
+                active = (row.get("status") or {}).get("type") == "active" and self.hosts.get(host, {}).get("state") == "online"
                 for key, card in list(cards.items()):
-                    if key.startswith("guardian:") and (card.get("turnId"), key[9:]) in receipts:
-                        self.notice(host, thread_id, key, None)
+                    if not key.startswith("guardian:"):
+                        continue
+                    turn_id, review_id = card.get("turnId"), key[9:]
+                    if (turn_id, review_id) in receipts or (
+                        missing and card.get("cliPending") and active and turn_id and turn_id == row.get("turnId")
+                    ):
+                        self.dismiss_guardian(host, thread_id, key, card)
+                    elif not card.get("cliPending") and pending == (turn_id, review_id):
+                        self.notice(host, thread_id, key, {**card, "cliPending": True})
+
+    def record_guardian(self, host, thread_id, p, strict):
+        '''
+        记录被拦审查，或用同回合的获批通知消退对应的旧卡。
+        '''
+        row = self.rows.get((host, thread_id), {})
+        turn_id = p.get("turnId") or row.get("turnId")
+        review_id = p.get("reviewId")
+        key = "guardian:" + str(review_id or turn_id)
+        target = p.get("targetItemId") or p.get("itemId")
+        review = p.get("review") or {}
+        status = str(review.get("status") or "").lower()
+        action = p.get("action") or {}
+        command = action.get("command") or action.get("cmd") or action.get("argv")
+        command = text(" ".join(map(str, command)) if isinstance(command, list) else command, 2400)
+        if strict or status in GUARDIAN_REJECTIONS:
+            if not self.accepts_pending_notice(host, thread_id, turn_id):
+                return
+            view = self.views.setdefault((host, thread_id), new_view())
+            if review_id and ([turn_id, review_id] in view.get("guardianResolved", [])
+                              or (turn_id, review_id) in self.guardian_receipts(host, thread_id)):
+                return
+            prior = view["notices"].get(key, {})
+            if not review_id and target and prior.get("targetItemId") not in {None, target}:
+                prior = {}
+            _, pending = self.guardian_pending(host, thread_id)
+            self.notice(host, thread_id, key, {
+                **prior, "kind": "guardian", "title": "Guardian 拦截", "blocking": True, "turnId": turn_id,
+                "reviewId": review_id, "targetItemId": target or prior.get("targetItemId"),
+                "cliPending": prior.get("cliPending", False) or pending == (turn_id, key[9:]),
+                "risk": review.get("riskLevel"), "text": text(review.get("rationale"), 2400), "command": command,
+            })
+        elif status == "approved" and turn_id:
+            cards = self.guardian_cards(host, thread_id, turn_id)
+            matches = [(k, card) for k, card in cards if k == key or
+                       target and target == card.get("targetItemId") or command and command == card.get("command")]
+            # 旧协议可能不带目标项。只在同回合仅有一张候选卡时按审批推进归并。
+            if not matches and len(cards) == 1 and (not target or not cards[0][1].get("targetItemId")):
+                matches = cards
+            for k, card in matches:
+                self.dismiss_guardian(host, thread_id, k, card)
 
     def accepts_pending_notice(self, host, thread_id, turn_id):
         '''
@@ -641,21 +766,7 @@ class Dashboard:
             elif method == "serverRequest/resolved":
                 self.notice(host, thread_id, "request:" + str(p["requestId"]), None)
             elif method in {"item/autoApprovalReview/completed", "autoApprovalReview/strictReviewRequired"}:
-                review = p.get("review") or {}
-                key = "guardian:" + str(p.get("reviewId") or p.get("turnId"))
-                if method.endswith("strictReviewRequired") or str(review.get("status", "")).lower() in {"denied", "timedout", "aborted"}:
-                    if (not self.accepts_pending_notice(host, thread_id, p.get("turnId"))
-                            or (p.get("turnId"), p.get("reviewId")) in self.guardian_receipts(host, thread_id)):
-                        return
-                    action = p.get("action") or {}
-                    command = action.get("command") or action.get("cmd") or action.get("argv")
-                    self.notice(host, thread_id, key, {
-                        "kind": "guardian", "title": "Guardian 拦截", "blocking": True, "turnId": p.get("turnId"),
-                        "risk": review.get("riskLevel"), "text": text(review.get("rationale"), 2400),
-                        "command": text(" ".join(map(str, command)) if isinstance(command, list) else command, 2400),
-                    })
-                else:
-                    self.notice(host, thread_id, key, None)
+                self.record_guardian(host, thread_id, p, method.endswith("strictReviewRequired"))
             elif method in {"turn/started", "turn/completed"}:
                 self.record_turn(host, thread_id, p["turn"], method)
             elif method in DELTAS or method in {"item/started", "item/completed", "item/fileChange/patchUpdated", "turn/diff/updated"}:
@@ -675,11 +786,15 @@ class Dashboard:
             prior = turn["items"].get(item_id, {})
             turn["items"][item_id] = {**prior, **self.view_item(host, raw, previous=prior)}
         view["turns"][turn_id] = turn
-        for key, card in list(view["notices"].items()):
-            if method == "turn/started" and card.get("turnId") != turn_id:
-                self.notice(host, thread_id, key, None)
         running = method == "turn/started"
         if running:
+            replay = incoming.get("startedAt") is not None and incoming["startedAt"] == old.get("startedAt")
+            for key, card in list(view["notices"].items()):
+                if key.startswith("guardian:"):
+                    if not replay or card.get("turnId") != turn_id:
+                        self.dismiss_guardian(host, thread_id, key, card)
+                elif card.get("turnId") != turn_id:
+                    self.notice(host, thread_id, key, None)
             self.update_notice_flags(host, thread_id)
         else:
             self.clear_pending_notices(host, thread_id, turn_id)
@@ -687,7 +802,7 @@ class Dashboard:
         if running or row.get("turnId") in {turn_id, None}:
             self.status_revision[(host, thread_id)] = self.cursor + 1
             status = {"type": "active" if running else "idle"}
-            if running and (row.get("status") or {}).get("type") == "active":
+            if running and row.get("turnId") == turn_id and (row.get("status") or {}).get("type") == "active":
                 status = row["status"]
             occurred = turn.get("startedAt" if running else "completedAt") or time.time()
             self.row(host, thread_id, turnId=turn_id if running else None, status=status,
@@ -717,6 +832,13 @@ class Dashboard:
         if not item_id:
             return
         items = turn["items"]
+        fresh_item = item_id not in items and method in {"item/started", "item/completed"}
+        executable = (method == "item/started" and raw.get("type") in EXECUTION_ITEMS
+                      and raw.get("status") not in TERMINAL | {"declined", "denied"})
+        if fresh_item and (raw.get("type") == "userMessage" or executable) and self.accepts_pending_notice(host, thread_id, turn_id):
+            for key, card in self.guardian_cards(host, thread_id, turn_id):
+                if not executable or item_id != card.get("targetItemId"):
+                    self.dismiss_guardian(host, thread_id, key, card)
         if method in DELTAS:
             kind, field, index_key = DELTAS[method]
             item = items.setdefault(item_id, {"id": item_id, "type": kind})

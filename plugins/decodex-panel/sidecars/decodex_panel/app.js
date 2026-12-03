@@ -561,7 +561,7 @@ function setSpeedMenu(open) {
   $("fast").setAttribute("aria-expanded", String(open));
 }
 
-function selectThread(key) {
+function selectThread(key, focusTitle = false) {
   const row = state.rows.get(key);
   if (!row) return;
   if (state.selected !== key) {
@@ -582,7 +582,7 @@ function selectThread(key) {
     setSpeedMenu(false);
     void loadThread();
   }
-  state.titleFocus = !state.inside && !wide.matches;
+  state.titleFocus = focusTitle && !state.inside && !wide.matches;
   state.inside = true;
   paint();
 }
@@ -963,7 +963,10 @@ $("threads").addEventListener("click", (event) => {
   const button = event.target.closest("[data-thread],[data-list-action]");
   if (!button) return;
   const { thread, listAction, scope } = button.dataset;
-  if (thread) { selectThread(thread); return; }
+  if (thread) {
+    selectThread(thread, event.detail === 0 && button.matches(":focus-visible"));
+    return;
+  }
   if (listAction === "create-project") { openProjectDialog("create"); return; }
   if (listAction === "edit-project" || listAction === "delete-project") {
     const project = state.projects.find((item) => projectKey(item) === scope);

@@ -198,6 +198,7 @@ a { color: var(--link); text-underline-offset: 2px; }
 }
 .thread-identity { flex: 1; min-width: 0; }
 .thread-identity h2 { font-size: 14px; font-weight: 640; line-height: 1.45; }
+#threadTitle:focus:not(:focus-visible) { outline: none; }
 #threadMeta { font-size: 12px; line-height: 1.4; }
 .badge {
   flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;
@@ -220,7 +221,7 @@ a { color: var(--link); text-underline-offset: 2px; }
 .tabs button[aria-selected="true"] { background: var(--selection); color: var(--foreground); font-weight: 600; }
 #transport { margin-inline-start: auto; padding-inline: 2px; text-align: end; font-size: 12px; }
 
-#notices { flex: 0 1 auto; max-height: min(29vh, 210px); min-height: 0; }
+#notices { flex-shrink: 0; max-height: min(29vh, 210px); min-height: 0; }
 #notices:not(:empty) { padding: 8px var(--chat-gutter) 0; display: grid; gap: 6px; }
 .callout {
   padding: 8px 10px; border: 1px solid var(--card-border); border-inline-start: 3px solid var(--link);
@@ -230,7 +231,10 @@ a { color: var(--link); text-underline-offset: 2px; }
 .callout.approval, .callout.question, .callout.gap { border-inline-start-color: var(--warning); }
 .callout strong { font-weight: 650; }
 .callout p, .callout pre { margin-top: 3px; }
-.callout pre { font-size: 12px; color: var(--code-foreground); white-space: pre-wrap; }
+.callout pre {
+  max-height: min(12vh, 88px); overflow-y: auto; overflow-wrap: anywhere;
+  font-size: 12px; color: var(--code-foreground); white-space: pre-wrap;
+}
 .callout .hint { color: var(--muted-foreground); font-size: 12px; }
 .callout .risk { font-size: 12px; margin-inline-start: 8px; color: var(--error); }
 .connection-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
