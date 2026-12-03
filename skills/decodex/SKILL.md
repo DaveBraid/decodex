@@ -69,15 +69,15 @@ Invoke `decodex <subcommand> ...` directly so approval prefix-matching stays cle
 
 ## 2.5 Autonomous Model, Reasoning Effort & Fast Selection
 
-Choose `--model` and `--effort` dynamically based on task difficulty rather than blindly inheriting static defaults:
+Before dispatching, run `decodex models --iq` (6h local cache from `codexradar.com/#iq`; also discovers newer model generations) and pick `--model` and `--effort` by **task uncertainty rather than code volume**, using live IQ scores to skip flat or regressed tiers:
 
-- **Primary model pool**: **default to `gpt-6.2-sol`** for general tasks; only switch to **`gpt-6.2-astra`** for genuinely hard problems (complex multi-module architecture, deep debugging, hard algorithmic work, or escalating after `sol` struggles). Check `decodex models --iq` whenever newer model generations arrive.
-- **Data-driven reasoning effort (no `ultra` unless requested)**:
-  - **Never select `ultra` unless explicitly requested by the user** (even if `ultra` posts the highest IQ score).
-  - For all other tiers (`low` / `medium` / `high` / `xhigh` / `max`), run `decodex models --iq` (6h local cache from `codexradar.com/#iq`, out of 150) and choose based on **task difficulty** together with each tier's **live IQ score** (avoiding higher effort tiers that score flat or regress). Prefer lighter effort (e.g., `low` or `medium`) for fast read-only log/code scouting turns, and speed-IQ sweet-spot tiers (e.g., `medium` or `high` once IQ approaches the plateau) for routine small edits instead of pushing minor fixes to `xhigh` / `max` for a few extra IQ points; reserve higher tiers via `decodex steer --model ... --effort ...` (still using live `decodex models --iq` scores and never `ultra` unless requested) for complex architecture, tough debugging, or major deliveries.
-- **Two non-negotiable guardrails**:
-  1. **User override always wins**: whenever the user specifies a model or effort level, follow it strictly.
-  2. **Transparent reporting**: mention the actual `model / effort` (from `decodex`'s returned JSON) when dispatching and include it in every wakeup's opening status quote line so the user can upgrade or downgrade anytime via `decodex steer --model ... --effort ...`.
+- **Default selection ladder (never pick `ultra` unless the user explicitly asks)**:
+  1. **Zero-uncertainty errands** (pulling logs, running ready commands, copy/version bumps, git push): `gpt-6.2-sol` / `low`.
+  2. **Routine coding, small fixes, or clear-plan implementation (low–medium uncertainty)**: skip `low` and use `gpt-6.2-sol` / `medium` or `high` (first high-IQ plateau—favor speed-IQ value instead of pushing minor edits higher for a few extra points).
+  3. **Unknown root causes, complex architecture, or milestone deliveries (high uncertainty)**: `gpt-6.2-sol` / `xhigh` or `max` (highest non-regressed tier).
+  4. **Hard algorithmic/research work, heavy cross-module refactors, or escalating after `sol` stalls**: upgrade to `gpt-6.2-astra` (`high` / `xhigh` / `max` per live IQ curve).
+- **Start lower, escalate on demand**: when torn between two tiers, start one tier lower; step up anytime (including scout → execution) via `decodex steer --model ... --effort ...` using live IQ scores.
+- **Guardrails**: (1) **User override always wins** (including explicit `ultra`); (2) **Transparent reporting** (state actual `model / effort` on dispatch and in every wakeup header so the user can override anytime).
 
 Leave Fast off by default to conserve quota. Use it only on explicit user request or for an especially urgent task. With `start` or `steer`, choose `--fast` for the thread or `--fast-once` for a single new turn. Use the latter with `steer` when the thread is idle. Use `decodex fast --on/--off` to change the thread default without sending input. Check the returned `serviceTier` (`priority` for Fast, `default` for standard) and `turnServiceTier` when present.
 
