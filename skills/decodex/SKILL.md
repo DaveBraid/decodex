@@ -21,6 +21,7 @@ Codex can investigate complex engineering tasks, follow precise instructions, an
 - **Before dispatch.** For repository work, multi-file reading, large documents, or local or remote troubleshooting, limit your own discovery to `decodex projects`, `decodex models`, and at most two short files explicitly named by the user per dispatch. Put all further investigation in the Codex `--prompt`. Do not batch-read files or run discovery scripts yourself.
 - **After dispatch.** Ask Codex to run the checks and report the evidence as part of the task. Digest the report and explain the results to the user. Do not repeat the execution checks yourself.
 - **CLI use.** Follow the command reference in Section 2. Do not read the installed `~/.local/bin/decodex` source to troubleshoot or repeatedly run `--help` to guess arguments.
+- **Two-phase scout-then-execute when facts are missing.** When logs, errors, or unfamiliar code must be inspected before designing a fix, neither guess blindly nor read logs yourself. First dispatch Codex for a **read-only scout turn** (inspect only, return crisp findings and root-cause evidence). Once woken up, digest the findings and design the solution yourself: if the fix is clear and low-risk, briefly state your diagnosis and plan to the user and immediately launch the execution turn on the same thread via `decodex steer` instead of waiting for another user prompt; if the scout surfaces major trade-offs, ambiguity, or high-risk changes, pause and confirm with the user first. Keep autonomous scouting to 1 round (at most 2) to avoid spinning.
 
 The only exception is an explicit request from the user for you to read or inspect something yourself.
 
@@ -72,7 +73,7 @@ Choose `--model` and `--effort` dynamically based on task difficulty rather than
 - **Primary model pool**: **default to `gpt-6.2-sol`** for general tasks; only switch to **`gpt-6.2-astra`** for genuinely hard problems (complex multi-module architecture, deep debugging, hard algorithmic work, or escalating after `sol` struggles). Check `decodex models --iq` whenever newer model generations arrive.
 - **Data-driven reasoning effort (no `ultra` unless requested)**:
   - **Never select `ultra` unless explicitly requested by the user** (even if `ultra` posts the highest IQ score).
-  - For all other tiers (`low` / `medium` / `high` / `xhigh` / `max`), run `decodex models --iq` (6h local cache from `codexradar.com/#iq`, out of 150) and choose based on **task difficulty** together with each tier's **live IQ score** (avoiding higher effort tiers that score flat or regress).
+  - For all other tiers (`low` / `medium` / `high` / `xhigh` / `max`), run `decodex models --iq` (6h local cache from `codexradar.com/#iq`, out of 150) and choose based on **task difficulty** together with each tier's **live IQ score** (avoiding higher effort tiers that score flat or regress). Prefer lighter effort (e.g., `low` or `medium`) for fast read-only log/code scouting turns, then step up via `decodex steer --model ... --effort ...` when moving into implementation or hard debugging.
 - **Two non-negotiable guardrails**:
   1. **User override always wins**: whenever the user specifies a model or effort level, follow it strictly.
   2. **Transparent reporting**: mention the actual `model / effort` (from `decodex`'s returned JSON) when dispatching and include it in every wakeup's opening status quote line so the user can upgrade or downgrade anytime via `decodex steer --model ... --effort ...`.
@@ -117,6 +118,7 @@ Route strictly by the returned JSON `event` field:
 
 3. **`TURN_DONE` (Turn completed normally)**
    - Digest the outcome and explain it naturally in your own voice following Section 5.
+   - If the completed turn was a **read-only scout turn** and the resulting plan is clear with no major trade-offs or high-risk changes, briefly share your diagnosis and plan and immediately continue into execution via `decodex steer` instead of making the user bounce the message back.
 
 4. **`FAILED` (Execution failed or was interrupted)**
    - Report the real failure reason and key error output honestly; run `decodex inspect --limit 6` if needed to pull exact failing commands and exit codes. Never fabricate or gloss over errors.
