@@ -1376,7 +1376,7 @@ vm.runInContext(`
         subprocess.run(["node", "-e", script, str(PANEL / "webui-view.js")], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行纯前端测试")
-    def test_sidebar_order_folding_paths_and_zero_duration(self):
+    def test_sidebar_order_folding_paths_and_duration(self):
         '''
         路径按主机及最长前缀归属，折叠后始终保留运行中线程。
         '''
@@ -1416,53 +1416,182 @@ assert.equal(duration(null),"");
 assert.equal(duration(0),"");
 assert.equal(duration(-4),"");
 assert.equal(duration(0.2),"1 ms");
+assert.equal(duration(998.6),"999 ms");
+assert.equal(duration(1000),"1 s");
+assert.equal(duration(1499),"1 s");
+assert.equal(duration(1500),"2 s");
+assert.equal(duration(59_499),"59 s");
+assert.equal(duration(59_500),"1m 00s");
+assert.equal(duration(61_500),"1m 02s");
+assert.equal(duration(119_500),"2m 00s");
 assert.equal(threadTime({recencyAt:100,updatedAt:180,activityAt:200}),200);
 assert.equal(threadTime({recencyAt:100,updatedAt:180}),180);
 """)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
-    def test_only_recent_rows_render_project_marker_and_title(self):
+    def test_thread_rows_render_recent_project_labels_and_active_sweep(self):
         '''
-        调用应用实际渲染函数，核对同一会话只在最近分区增加项目标签。
+        核对项目标签仅出现在最近分区，标题扫光仅用于仍可推进的回合。
         '''
         app = (PANEL / "app.js").read_text(encoding="utf-8")
         prelude = """
-const state = {hosts:new Map()};
+const state = {hosts:new Map([["local", {state:"online"}]])};
 const keyOf = (host,id)=>host+id;
 const titleOf = row=>row.name;
-const threadStatus = ()=>["idle","已完成"];
 const formatClock = ()=>"01:18";
 const escape = value=>String(value);
 const indicator = ()=>"";
 const projectIcon = marker=>"<svg>"+marker.icon+"</svg>";
 """
-        self.run_view(prelude + app[app.index("function threadRow("):app.index("function pager(")] + r"""
+        self.run_view(prelude + app[app.index("function threadStatus("):app.index("function labelModel(")]
+                      + app[app.index("function threadRow("):app.index("function pager(")] + r"""
 const row = {host:"local",id:"thread",name:"Demo"};
 const project = {title:"Project Name",marker:{icon:"flask"}};
 assert.match(threadRow(row,"recent",project), /<svg>flask<\/svg>[\s\S]*Project Name/);
 assert.doesNotMatch(threadRow(row,"project",project), /thread-project/);
 assert.doesNotMatch(threadRow(row,"recent",null), /thread-project/);
+const active = {...row, status:{type:"active"}};
+for (const scope of ["recent", "project"]) {
+  assert.match(threadRow(active, scope), /thread-title title-sweep/);
+  assert.match(threadRow(active, scope), /data-thread-id="thread"/);
+  assert.doesNotMatch(threadRow(active, scope), /class="thread-row"[^>]*\btitle=/);
+  assert.match(threadRow({...row, turnId:"turn"}, scope), /thread-title title-sweep/);
+  assert.match(threadRow({...active, hasAsync:true}, scope), /thread-title title-sweep/);
+  for (const inactive of [row, {...active, archived:true}, {...active, waiting:true},
+    {...active, guardian:true}, {...row, lastTurnStatus:"failed"}, {...row, lastTurnStatus:"completed"},
+    {...active, status:{type:"active", activeFlags:["waitingOnUserInput"]}}, {...active, host:"remote"}]) {
+    assert.doesNotMatch(threadRow(inactive, scope), /title-sweep/);
+  }
+}
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行标题悬停测试")
+    def test_thread_tooltip_uses_raw_id_and_cancels_pending_hover(self):
+        '''
+        用可控时钟测试真实悬停逻辑，核对 ID、截断标题、边缘定位和离场清理。
+        '''
+        app = (PANEL / "app.js").read_text(encoding="utf-8")
+        self.run_view(r"""
+const handlers = new Map(), timers = new Map();
+const doc = { addEventListener: (name, callback) => handlers.set(name, callback) };
+const document = { ...doc, documentElement: { clientWidth: 360, clientHeight: 400 } };
+const window = { addEventListener: (name, callback) => handlers.set(name, callback) };
+let serial = 0;
+const setTimeout = (callback, delay) => { assert.equal(delay, 600); timers.set(++serial, callback); return serial; };
+const clearTimeout = id => timers.delete(id);
+const advance = () => { for (const [id, callback] of timers) { timers.delete(id); callback(); } };
+const title = {}, code = {};
+const tip = { hidden: true, offsetWidth: 190, offsetHeight: 48, clientHeight: 46, scrollHeight: 46, style: {},
+  classList: { toggle: (name, on) => { tip.above = on; } },
+  querySelector: selector => selector === "code" ? code : title };
+const $ = id => { assert.equal(id, "threadTooltip"); return tip; };
+const anchor = { dataset: {threadId: 'opaque<&"id'}, textContent: "完整标题", isConnected: true,
+  matches: selector => selector === ":hover", closest: selector => selector === "[data-thread-id]" ? anchor : null,
+  contains: node => node === anchor, clientWidth: 75, scrollWidth: 180 };
+const mouse = { pointerType: "mouse", target: anchor, relatedTarget: null, clientX: 55, clientY: 80 };
+""" + app[app.index("let threadTooltipAnchor"):app.index("function updateHTML(")] + r"""
+handlers.get("pointerover")(mouse);
+handlers.get("pointerover")(mouse);
+assert.equal(timers.size, 1);
+assert.equal(tip.hidden, true);
+handlers.get("pointerout")(mouse);
+advance();
+assert.equal(tip.hidden, true);
+handlers.get("pointerover")(mouse);
+handlers.get("pointermove")({ ...mouse, clientX: 346, clientY: 382 });
+assert.equal(timers.size, 1);
+advance();
+assert.equal(tip.hidden, false);
+assert.equal(code.textContent, anchor.dataset.threadId);
+assert.equal(title.textContent, anchor.textContent);
+assert.equal(title.hidden, false);
+assert.equal(tip.above, true);
+assert.equal(tip.style.left, "143px");
+assert.equal(tip.style.top, "321px");
+handlers.get("pointermove")(mouse);
+assert.equal(tip.above, false);
+assert.equal(tip.style.left, "68px");
+assert.equal(tip.style.top, "93px");
+tip.offsetWidth = 340;
+handlers.get("pointermove")({ ...mouse, clientX: 175 });
+assert.equal(tip.style.left, "10px");
+tip.offsetWidth = 190;
+handlers.get("scroll")();
+assert.equal(tip.hidden, true);
+handlers.get("pointerover")(mouse);
+handlers.get("scroll")();
+advance();
+assert.equal(tip.hidden, true);
+tip.scrollHeight = 700;
+handlers.get("pointerover")(mouse);
+advance();
+assert.equal(title.hidden, true);
+assert.equal(code.textContent, anchor.dataset.threadId);
+handlers.get("click")();
+tip.scrollHeight = tip.clientHeight;
+anchor.scrollWidth = anchor.clientWidth;
+handlers.get("pointerover")(mouse);
+advance();
+assert.equal(title.hidden, true);
+assert.equal(code.textContent, anchor.dataset.threadId);
+handlers.get("click")();
+handlers.get("pointerover")(mouse);
+anchor.isConnected = false;
+advance();
+assert.equal(tip.hidden, true);
+handlers.get("pointerover")({ ...mouse, pointerType: "touch" });
+assert.equal(timers.size, 0);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
+    def test_stream_offsets_skip_existing_text_and_mark_only_rendered_suffix(self):
+        '''
+        验证文本跨 Markdown 节点时的后缀位置，以及语法重解析时的安全退化。
+        '''
+        self.run_view("""
+const NodeFilter = {SHOW_TEXT: 4};
+const document = {createTreeWalker(source) {
+  const iterator = source.nodes.values();
+  return {nextNode() { this.currentNode = iterator.next().value; return this.currentNode; }};
+}};
+const block = (...values) => ({textContent: values.join(""), nodes: values.map(data => ({length:data.length}))});
+const desired = block("Stable", " text more", "\\nNew paragraph");
+const offsets = streamOffsets(desired, "Stable text\\n");
+assert.equal(offsets.has(desired.nodes[0]), false);
+assert.equal(offsets.get(desired.nodes[1]), 5);
+assert.equal(offsets.get(desired.nodes[2]), 0);
+const changed = streamOffsets(desired, "**Stable text\\n");
+assert.equal(desired.nodes.some(node => changed.has(node)), false);
 """)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
     def test_encrypted_reasoning_is_omitted_from_activity_groups(self):
         '''
-        加密或空摘要不产生可展开项；仍展示同组工具和可读思考。
+        加密或空摘要不产生可展开项，工具、可读思考和回合用时统一取整。
         '''
         app = (PANEL / "app.js").read_text(encoding="utf-8")
         self.run_view("""
 const state = {open:new Set()};
 const escape = String, safeMarkdown = String, glyph = ()=>"", formatClock = ()=>"";
 const MESSAGE_TYPES = new Set();
+const liveItems = new WeakSet();
 """ + app[app.index("function renderActivity("):app.index("function renderStream(")] + """
 const empty = {id:"a",type:"reasoning",summary:["  "],content:[],encryptedContent:"secret"};
-const tool = {id:"b",type:"commandExecution",command:"check",output:"ok"};
-const history = {id:"c",type:"reasoning",summary:[],content:["readable"]};
-const html = items => turnHTML({id:"turn",items});
+const tool = {id:"b",type:"commandExecution",command:"check",output:"ok",durationMs:1500};
+const history = {id:"c",type:"reasoning",summary:[],content:["readable"],startedAtMs:4000,completedAtMs:7499};
+const html = items => turnHTML({id:"turn",items,durationMs:59_500});
 assert.doesNotMatch(html([empty]), /details|secret|没有可显示的输出/);
 assert.doesNotMatch(html([empty,tool]), /activity-group|思考摘要/);
 assert.match(html([empty,tool]), /check/);
 assert.match(html([history]), /readable/);
+assert.match(html([tool]), /item-stat numeric">2 s</);
+assert.match(html([history]), /item-stat numeric">3 s</);
+assert.match(html([]), /numeric">1m 00s</);
+liveItems.add(history);
+const active = {id:"turn", status:"inProgress", items:[history]};
+assert.match(turnHTML(active), /data-stream-text/);
+assert.doesNotMatch(turnHTML({...active, status:"completed"}), /data-stream-text/);
+assert.doesNotMatch(turnHTML({...active, items:[{...history}]}), /data-stream-text/);
 """)
 
 

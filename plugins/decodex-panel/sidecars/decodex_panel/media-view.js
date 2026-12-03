@@ -103,23 +103,6 @@ function useThreadMedia(markdown) {
   markdown.renderer.rules.image = (tokens, i) => escape(tokens[i].content || "图片");
 }
 
-function replaceMediaMarkup(node, html, update) {
-  // 流式增量重绘回合时，沿用已加载的媒体节点与用户播放状态。
-  const saved = new Map();
-  const keyOfSlot = (slot) => JSON.stringify([slot.dataset.media, slot.dataset.kind, slot.dataset.label]);
-  for (const slot of node.querySelectorAll("[data-media]")) {
-    const key = keyOfSlot(slot);
-    if (!saved.has(key)) saved.set(key, []);
-    saved.get(key).push(slot);
-  }
-  if (!update(node, html)) return false;
-  for (const slot of node.querySelectorAll("[data-media]")) {
-    const prior = saved.get(keyOfSlot(slot))?.shift();
-    if (prior) slot.replaceWith(prior);
-  }
-  return true;
-}
-
 class ThreadMediaView {
   constructor(root, request, onLayout) {
     this.root = root;
@@ -147,9 +130,12 @@ class ThreadMediaView {
       if (action === "zoom-in" || action === "zoom-out") this.setZoom(this.zoom + (action === "zoom-in" ? .5 : -.5));
       if (action === "download" && this.previewImage) void this.download(this.previewImage);
     });
-    this.preview.addEventListener("close", () => {
+    this.preview.addEventListener("close", async () => {
+      // 退场仍需显示原图，等待内容层淡出后再清理。
+      if (this.preview.open) return;
       this.previewImage = null;
-      this.visual.removeAttribute("src");
+      await Promise.allSettled(this.preview.getAnimations().map((animation) => animation.finished));
+      if (!this.preview.open) this.visual.removeAttribute("src");
     });
   }
 
@@ -195,6 +181,7 @@ class ThreadMediaView {
     const { node, path, kind, host } = entry;
     const name = mediaName(path);
     node.classList.toggle("media-unavailable", Boolean(error));
+    node.toggleAttribute("data-loading", loading);
     node.innerHTML = `${glyph(kind)}<span class="media-card-info">
       <span class="media-name" title="${escape(name)}">${escape(name)}</span>
       <span class="media-detail" aria-live="polite">${escape(error || host)}</span></span>
@@ -256,7 +243,11 @@ class ThreadMediaView {
     button.className = "media-thumb";
     button.dataset.mediaAction = "lightbox";
     button.setAttribute("aria-label", "查看大图 " + entry.label);
-    image.addEventListener("load", this.onLayout, { once: true });
+    image.addEventListener("load", () => {
+      entry.node.removeAttribute("data-loading");
+      image.classList.add("is-loaded");
+      this.onLayout();
+    }, { once: true });
     image.addEventListener("error", () => this.card(entry, "重试", "图像无法显示"), { once: true });
     image.src = entry.url;
     button.append(image);
@@ -269,7 +260,11 @@ class ThreadMediaView {
     video.playsInline = true;
     video.preload = "metadata";
     video.setAttribute("aria-label", entry.label);
-    video.addEventListener("loadedmetadata", this.onLayout, { once: true });
+    video.addEventListener("loadedmetadata", () => {
+      entry.node.removeAttribute("data-loading");
+      video.classList.add("is-loaded");
+      this.onLayout();
+    }, { once: true });
     video.addEventListener("error", () => this.card(entry, "重试", "视频暂不可播放"), { once: true });
     video.src = data.url;
     entry.node.replaceChildren(video);
@@ -309,7 +304,8 @@ class ThreadMediaView {
     const button = entry.kind === "file" ? entry.node : this.preview.querySelector('[data-lightbox="download"]');
     button.setAttribute("aria-busy", "true");
     const feedback = document.getElementById(this.preview.open ? "mediaLightboxStatus" : "mediaStatus");
-    feedback.textContent = "";
+    if (feedback.id === "mediaStatus") feedback.hidden = true;
+    else feedback.textContent = "";
     try {
       const data = await this.prepare(entry, true);
       if (entry.cancel.signal.aborted) return;
@@ -325,7 +321,11 @@ class ThreadMediaView {
         if (navigator.userActivation && !navigator.userActivation.isActive) {
           anchor.textContent = "保存 " + data.name;
           feedback.replaceChildren(anchor);
-          anchor.addEventListener("click", () => setTimeout(() => anchor.remove(), 0), { once: true });
+          feedback.hidden = false;
+          anchor.addEventListener("click", () => setTimeout(() => {
+            if (feedback.id === "mediaStatus") feedback.hidden = true;
+            else anchor.remove();
+          }, 0), { once: true });
           return;
         }
       } else {
@@ -336,7 +336,10 @@ class ThreadMediaView {
       anchor.click();
       anchor.remove();
     } catch (error) {
-      if (!entry.cancel.signal.aborted) feedback.textContent = this.errorText(error);
+      if (!entry.cancel.signal.aborted) {
+        feedback.textContent = this.errorText(error);
+        feedback.hidden = false;
+      }
     } finally {
       button.removeAttribute("aria-busy");
       entry.downloading = false;

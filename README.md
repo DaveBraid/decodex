@@ -121,6 +121,10 @@ start or extend Codex inference.
   `~/.decodex/cache/media` remain available offline. The default budget is
   500 MiB across hosts, with limits of 20 MiB per image and 200 MiB per video
   or other file.
+- **Sidecar visuals in v2.1.0.** Controls and view transitions honor reduced
+  motion. Running titles shimmer, and new streamed text fades in. Hover over a
+  title to see its thread ID by the pointer. Durations shown in seconds use
+  whole seconds.
 
 See the [plugin's third-party notices](plugins/decodex-panel/THIRD_PARTY_NOTICES.md).
 

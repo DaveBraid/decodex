@@ -57,7 +57,10 @@
       </div>
       <div id="overviewNotice"></div>
       <nav id="threads" class="thread-list" aria-label="线程列表" aria-busy="true">
-        <p class="empty">读取线程快照…</p>
+        <div class="loading-state" role="status">
+          <p class="empty">读取线程快照…</p>
+          <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div>
+        </div>
       </nav>
     </aside>
 
@@ -100,7 +103,7 @@
                     <svg class="icon" aria-hidden="true"><use href="#icon-bolt"></use></svg>
                     <span class="speed-once" aria-hidden="true">1</span>
                   </button>
-                  <div id="fastOptions" class="speed-menu" role="group" aria-label="Fast 速度选项" hidden>
+                  <div id="fastOptions" class="speed-menu" role="group" aria-label="Fast 速度选项" hidden inert>
                     <button id="fastAlways" type="button">常开</button>
                     <span id="fastOnceOption"><button id="fastOnce" type="button">仅一次</button></span>
                   </div>
@@ -108,9 +111,9 @@
                 <span id="composerModel" class="composer-model mono muted"></span>
               </div>
               <div class="composer-right">
-                <button id="stop" type="button" class="stop" title="停止当前回合" aria-label="停止" hidden>
+                <div class="stop-slot"><button id="stop" type="button" class="stop" title="停止当前回合" aria-label="停止" hidden>
                   <svg class="icon" aria-hidden="true"><use href="#icon-stop"></use></svg>
-                </button>
+                </button></div>
                 <button id="queue" type="button">排队</button>
                 <button id="send" type="submit" class="primary"><span id="sendLabel">发送</span>
                   <svg class="icon" aria-hidden="true"><use href="#icon-send"></use></svg>
@@ -123,7 +126,10 @@
       </div>
     </section>
   </main>
-  <p id="mediaStatus" class="media-feedback" role="status"></p>
+  <div id="threadTooltip" class="thread-tooltip" role="tooltip" hidden>
+    <div class="thread-tooltip-title" hidden></div><code></code>
+  </div>
+  <p id="mediaStatus" class="media-feedback" role="status" hidden></p>
   <dialog id="mediaLightbox" aria-labelledby="mediaLightboxTitle">
     <div class="media-lightbox-header">
       <h2 id="mediaLightboxTitle"></h2>

@@ -8,6 +8,7 @@ const keyOf = (host, id) => JSON.stringify([host, id]);
 const titleOf = (t) => t.name || t.preview || "未命名线程";
 const blank = () => ({ turns: Object.create(null), notices: Object.create(null), queue: null, older: null });
 const wide = matchMedia("(min-width: 760px)");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
 const markdown = window.markdownit({ html: false, linkify: false });
 const glyph = (name) => `<svg class="icon" aria-hidden="true"><use href="#icon-${name}"></use></svg>`;
@@ -61,11 +62,94 @@ const state = {
   notice: "", noticeError: false, action: null, ready: false,
 };
 const rendered = new WeakMap();
+const queueExits = new Map();
+const viewAnimations = new WeakMap();
 const markdownCache = new Map();
-let renderTimer;
+const liveItems = new WeakSet();
+let renderTimer, displayedThread, displayedTab, displayedDiff;
 const mediaView = new ThreadMediaView($("content"), fetchPanel, () => {
   if (state.tab === "stream" && state.follow) $("content").scrollTop = $("content").scrollHeight;
 });
+
+let threadTooltipAnchor, threadTooltipTimer, threadTooltipX, threadTooltipY;
+
+function hideThreadTooltip() {
+  /*
+   * 清理当前标题的悬停计时，并立即开始浮层退场。
+   */
+  if (!threadTooltipAnchor) return;
+  clearTimeout(threadTooltipTimer);
+  threadTooltipAnchor = threadTooltipTimer = undefined;
+  $("threadTooltip").hidden = true;
+}
+
+function threadTooltipHovered() {
+  /*
+   * 流式刷新可能移走或折叠被指向的标题，显示前确认它仍在鼠标下。
+   */
+  return threadTooltipAnchor?.isConnected && threadTooltipAnchor.matches(":hover") && !threadTooltipAnchor.closest("[inert]");
+}
+
+function positionThreadTooltip(tip) {
+  /*
+   * 优先放在指针右下方，各轴空间不足时独立翻转，再限制到视口内。
+   */
+  const { clientWidth, clientHeight } = document.documentElement;
+  const { offsetWidth, offsetHeight } = tip;
+  const inset = 10, gap = 13;
+  const maxLeft = clientWidth - offsetWidth - inset;
+  const maxTop = clientHeight - offsetHeight - inset;
+  const placeAbove = threadTooltipY + gap > maxTop;
+  const left = threadTooltipX + gap > maxLeft ? threadTooltipX - gap - offsetWidth : threadTooltipX + gap;
+  const top = placeAbove ? threadTooltipY - gap - offsetHeight : threadTooltipY + gap;
+  tip.classList.toggle("above", placeAbove);
+  tip.style.left = `${Math.max(inset, Math.min(left, maxLeft))}px`;
+  tip.style.top = `${Math.max(inset, Math.min(top, maxTop))}px`;
+}
+
+function showThreadTooltip() {
+  /*
+   * 用原始线程 ID 填写浮层。有截断时补充完整标题，并根据视口留白定位。
+   */
+  if (!threadTooltipHovered()) { hideThreadTooltip(); return; }
+  const anchor = threadTooltipAnchor;
+  const tip = $("threadTooltip");
+  const title = tip.querySelector(".thread-tooltip-title");
+  title.hidden = anchor.scrollWidth <= anchor.clientWidth;
+  title.textContent = title.hidden ? "" : anchor.textContent;
+  tip.querySelector("code").textContent = anchor.dataset.threadId;
+  tip.hidden = false;
+  // 极长的标题占满视口时优先保留完整 ID。
+  if (!title.hidden && tip.scrollHeight > tip.clientHeight) title.hidden = true;
+  positionThreadTooltip(tip);
+}
+
+document.addEventListener("pointerover", (event) => {
+  if (event.pointerType !== "mouse") return;
+  const anchor = event.target.closest("[data-thread-id]");
+  if (!anchor?.dataset.threadId || anchor === threadTooltipAnchor) return;
+  hideThreadTooltip();
+  threadTooltipAnchor = anchor;
+  threadTooltipX = event.clientX;
+  threadTooltipY = event.clientY;
+  threadTooltipTimer = setTimeout(showThreadTooltip, 600); // 同一标题内移动时沿用原计时。
+});
+document.addEventListener("pointermove", (event) => {
+  if (event.pointerType !== "mouse" || !threadTooltipAnchor?.contains(event.target)) return;
+  threadTooltipX = event.clientX;
+  threadTooltipY = event.clientY;
+  const tip = $("threadTooltip");
+  if (!tip.hidden) positionThreadTooltip(tip);
+});
+document.addEventListener("pointerout", (event) => {
+  if (event.pointerType === "mouse" && threadTooltipAnchor?.contains(event.target) &&
+      !threadTooltipAnchor.contains(event.relatedTarget)) hideThreadTooltip();
+});
+for (const event of ["pointerdown", "pointercancel", "click", "scroll", "wheel", "visibilitychange"]) {
+  document.addEventListener(event, hideThreadTooltip, { capture: true, passive: true });
+}
+window.addEventListener("blur", hideThreadTooltip);
+window.addEventListener("resize", hideThreadTooltip);
 
 function updateHTML(node, value) {
   if (rendered.get(node) === value) return false;
@@ -74,6 +158,89 @@ function updateHTML(node, value) {
   return true;
 }
 
+function animateView(node, distance) {
+  /*
+   * 视图切换时用同一组缓动；连续切换会取消上一段过渡。
+   */
+  viewAnimations.get(node)?.cancel();
+  const motion = getComputedStyle(document.documentElement);
+  viewAnimations.set(node, node.animate([
+    { opacity: .72, translate: reducedMotion.matches ? "none" : `0 ${distance}px` },
+    { opacity: 1, translate: "none" },
+  ], { id: "view-in", duration: reducedMotion.matches ? 1 : parseFloat(motion.getPropertyValue("--dur-base")),
+    easing: motion.getPropertyValue("--ease-out-expo").trim() }));
+}
+
+function enterNodes(nodes) {
+  /*
+   * 仅为实际挂载的可见卡片播放入场；流式改写后的原有节点持续显示。
+   */
+  if (reducedMotion.matches) return;
+  const fresh = new Set(nodes);
+  const cards = nodes.filter((node) => node.matches?.(
+    ".thread-row,.message,.activity-item,.activity-group,.review-file,.queue-entry,.callout,.media-card,.media-file,.empty"
+  ) && !node.closest("[inert]") && !node.parentElement?.closest("details:not([open])") &&
+    // 单项提升为一组时，组内已有卡片无需再次淡入。
+    (!node.matches(".activity-group") || Array.from(node.querySelectorAll(".activity-item")).every((item) => fresh.has(item))));
+  if (!cards.length) return;
+  const motion = getComputedStyle(document.documentElement);
+  const options = { id: "mount-in", duration: parseFloat(motion.getPropertyValue("--dur-base")),
+    easing: motion.getPropertyValue("--ease-out-expo").trim() };
+  const entering = new Set(cards);
+  for (const card of cards) {
+    let covered = false;
+    for (let parent = card.parentElement; parent; parent = parent.parentElement) {
+      if (entering.has(parent)) { covered = true; break; }
+    }
+    if (!covered) card.animate([{ opacity: .4, translate: "0 5px" }, { opacity: 1, translate: "none" }], options);
+  }
+}
+
+function removeNode(node) {
+  /*
+   * 队列项离场时先移出交互，再淡出并收拢高度；其它过期节点直接清理。
+   */
+  if (!node.matches?.(".queue-entry") || reducedMotion.matches || !node.isConnected) { node.remove(); return; }
+  if (queueExits.has(node)) return;
+  node.inert = true;
+  const motion = getComputedStyle(document.documentElement);
+  const exit = node.animate([
+    { gridTemplateRows: "1fr", opacity: 1 },
+    { gridTemplateRows: "0fr", opacity: 0 },
+  ], { duration: parseFloat(motion.getPropertyValue("--dur-fast")), easing: motion.getPropertyValue("--ease-standard").trim() });
+  queueExits.set(node, exit);
+  exit.onfinish = () => { queueExits.delete(node); node.remove(); };
+}
+
+function updateMarkup(node, value) {
+  /*
+   * 用模板增量更新可动区域，返回是否需要重新校准滚动位置。
+   */
+  if (rendered.get(node) === value) return false;
+  rendered.set(node, value);
+  const template = document.createElement("template");
+  template.innerHTML = value;
+  const focused = node.contains(document.activeElement) ? document.activeElement : null;
+  const updated = reconcileMarkup(node, template.content, enterNodes, removeNode, !reducedMotion.matches);
+  if (focused?.isConnected && document.activeElement === document.body) focused.focus({ preventScroll: true });
+  for (const [card, exit] of queueExits) {
+    // 同一队列项在离场途中回补时，恢复原节点。
+    if (!updated.has(card)) continue;
+    exit.cancel();
+    card.inert = false;
+    queueExits.delete(card);
+  }
+  return true;
+}
+
+reducedMotion.addEventListener("change", () => {
+  if (!reducedMotion.matches) return;
+  for (const animation of document.getAnimations()) {
+    if (["mount-in", "view-in", "stream-fade"].includes(animation.id)) animation.cancel();
+  }
+  for (const exit of queueExits.values()) exit.finish();
+});
+
 function paint() {
   // 合并网络增量，保留输入和当前展开状态。
   if (!renderTimer) {
@@ -81,6 +248,7 @@ function paint() {
       renderTimer = null;
       renderOverview();
       renderThread();
+      if (threadTooltipAnchor && !threadTooltipHovered()) hideThreadTooltip();
     }, 70);
   }
 }
@@ -117,16 +285,24 @@ function threadStatus(row) {
   if (state.hosts.get(row.host)?.state !== "online") return ["offline", "离线"];
   if (row.guardian) return ["guardian", "待拍板"];
   if (row.waiting || flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput")) return ["approval", "待拍板"];
-  if (type === "active") {
+  if (type === "systemError") return ["error", "出错"];
+  if (sidebarRunning(row)) {
     if (row.hasQuestion) return ["question", "运行中有提问"];
     if (row.hasAsync) return ["question", "运行中有消息"];
     return ["running", "运行中"];
   }
-  if (type === "systemError" || row.lastTurnStatus === "failed") return ["error", "出错"];
+  if (row.lastTurnStatus === "failed") return ["error", "出错"];
   if (row.archived) return ["idle", "已归档"];
   if (row.lastTurnStatus === "interrupted") return ["idle", "已停止"];
   if (row.lastTurnStatus === "completed") return ["idle", "已完成"];
   return ["idle", "空闲"];
+}
+
+function titleIsRunning(kind) {
+  /*
+   * 非阻塞的消息和提问仍可随回合推进，阻塞状态已由 threadStatus 单独分类。
+   */
+  return kind === "running" || kind === "question";
 }
 
 function labelModel(row) {
@@ -158,7 +334,7 @@ function reconnectCard(host) {
     (host.state === "unknown" ? "首次连接后读取线程" : (last ? "离线，显示上次快照" : "离线，尚无快照"));
   const action = host.state === "connecting" ? "" :
     `<button type="button" data-reconnect="${escape(host.id)}">${host.state === "unknown" ? "连接" : "重新连接"}</button>`;
-  return `<section class="callout gap connection-card">
+  return `<section class="callout gap connection-card" data-render-key="connection:${escape(host.id)}">
     <strong class="mono">${escape(host.id)}</strong><span>${description}${last ? ` · ${escape(last)}` : ""}</span>${action}</section>`;
 }
 
@@ -167,22 +343,22 @@ function renderOverview() {
   const online = hosts.filter((h) => h.state === "online").length;
   const offline = hosts.filter((h) => h.state === "offline").length;
   $("hostTotals").textContent = state.ready ? `${online} 在线${offline ? ` · ${offline} 离线` : ""}` : "正在连接";
-  updateHTML($("hosts"), [
-    `<button data-host="" aria-pressed="${!state.filter}" type="button">全部 <span class="numeric">${state.rows.size}</span></button>`,
-    ...hosts.map((h) => `<button type="button" data-host="${escape(h.id)}" aria-pressed="${state.filter === h.id}"
+  updateMarkup($("hosts"), [
+    `<button data-render-key="all" data-host="" aria-pressed="${!state.filter}" type="button">全部 <span class="numeric">${state.rows.size}</span></button>`,
+    ...hosts.map((h) => `<button type="button" data-render-key="host:${escape(h.id)}" data-host="${escape(h.id)}" aria-pressed="${state.filter === h.id}"
         title="${escape(h.id)} · ${hostLabel(h)}" aria-label="${escape(h.id)}，${hostLabel(h)}">
         ${indicator(h.state)}<span class="host-name mono">${escape(h.id)}</span></button>`),
   ].join(""));
   const selectedHost = state.hosts.get(state.filter);
-  updateHTML($("overviewNotice"), selectedHost ? reconnectCard(selectedHost) :
+  updateMarkup($("overviewNotice"), selectedHost ? reconnectCard(selectedHost) :
     (state.ready && !state.connected ? '<p class="callout gap connection-card">面板连接中断，正在恢复。</p>' : ""));
 
   if (!state.ready) return;
   $("threads").setAttribute("aria-busy", "false");
-  const assigned = projectAssignments(state.projects, state.rows.values());
+  const assigned = projectAssignments(state.projects, [...state.rows.values()]);
   const rows = rowsForList(assigned);
   const query = $("search").value.trim().toLocaleLowerCase();
-  const recent = threadPage(rows, state.recentCollapsed ? 0 : state.recentLimit);
+  const recent = threadPage(rows, state.recentLimit);
   const byProject = new Map(state.projects.map((project) => [project, []]));
   const other = [];
   for (const row of rows) (byProject.get(assigned.get(row)) || other).push(row);
@@ -193,9 +369,11 @@ function renderOverview() {
   const output = `<section class="sidebar-section" aria-label="最近" data-section="recent">
     <div class="section-heading"><h2><button type="button" class="section-toggle" data-nav="recent"
       data-list-action="fold-recent" aria-expanded="${!state.recentCollapsed}">${glyph("chevron")}最近</button></h2></div>
-    ${recent.visible.map((row) => threadRow(row, "recent", assigned.get(row))).join("")}
+    ${recent.visible.slice(0, recent.running).map((row) => threadRow(row, "recent", assigned.get(row))).join("")}
     ${!rows.length ? '<p class="empty">当前筛选没有线程。</p>' : ""}
-    ${state.recentCollapsed ? "" : pager("recent", recent.remaining, state.recentLimit > RECENT_LIMIT, "展开更多")}
+    <div class="sidebar-fold" data-render-key="recent-idle" ${state.recentCollapsed ? "inert" : ""}><div class="sidebar-fold-inner">
+      ${recent.visible.slice(recent.running).map((row) => threadRow(row, "recent", assigned.get(row))).join("")}
+      ${pager("recent", recent.remaining, state.recentLimit > RECENT_LIMIT, "展开更多")}</div></div>
     </section>
     <section class="sidebar-section" aria-label="项目" data-section="projects">
       <div class="section-heading"><h2>项目</h2><button type="button" class="project-action" data-list-action="create-project"
@@ -206,7 +384,7 @@ function renderOverview() {
       ${!projects.length && !other.length ? '<p class="empty">当前筛选没有项目。</p>' : ""}
     </section>`;
   const focused = document.activeElement?.dataset.nav;
-  if (updateHTML($("threads"), output) && focused)
+  if (updateMarkup($("threads"), output) && focused && document.activeElement === document.body)
     $("threads").querySelector(`[data-nav="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 
@@ -217,8 +395,9 @@ function threadRow(row, scope, project) {
     ? duration((Math.floor(Date.now() / 1000) - row.startedAt) * 1000) : formatClock(threadTime(row));
   const fast = fastMode(row, state.hosts.get(row.host));
   return `<button type="button" data-thread="${escape(key)}" data-nav="${escape(scope + ":" + key)}"
-      class="thread-row" aria-current="${key === state.selected}" title="${escape(titleOf(row))}">
-    <span class="thread-top">${indicator(kind)}<span class="thread-title">${escape(titleOf(row))}</span>
+      class="thread-row" aria-current="${key === state.selected}">
+    <span class="thread-top">${indicator(kind)}<span class="thread-title${titleIsRunning(kind) ? " title-sweep" : ""}"
+      data-thread-id="${escape(row.id)}">${escape(titleOf(row))}</span>
       <span class="thread-time muted numeric">${escape(clock)}</span></span>
     <span class="thread-foot">
       ${scope === "recent" && project ? `<span class="thread-project" title="${escape(project.title)}">
@@ -251,7 +430,9 @@ function projectRow(project, rows) {
   const limit = state.projectPages.get(key) || RECENT_LIMIT;
   const page = threadPage(rows, limit);
   const title = project?.title || "其他";
-  return `<div class="project-entry${project ? "" : " project-other"}" data-project="${id}">
+  const active = rows.slice(0, page.running).map((row) => threadStatus(row)[0]);
+  const dot = active.some(titleIsRunning) ? "running" : active.some((kind) => kind === "guardian" || kind === "approval") ? "approval" : "idle";
+  return `<div class="project-entry${project ? "" : " project-other"}" data-render-key="project:${id}" data-project="${id}">
     <div class="project-header">
       <button type="button" class="project-toggle" data-list-action="toggle-project" data-scope="${id}"
          data-nav="project:${id}" aria-expanded="${!folded}" title="${escape(project?.roots.join(" · ") || title)}">
@@ -259,7 +440,7 @@ function projectRow(project, rows) {
         <span class="project-title">${escape(title)}</span>
         ${project?.host && project.host !== "local" ? `<span class="project-host mono" title="${escape(project.host)}">${escape(project.host)}</span>` : ""}
         ${page.running ? `<span class="project-running numeric" title="${page.running} 个运行中" aria-label="${page.running} 个运行中">
-          ${indicator("running")}${page.running}</span>` : ""}
+          ${indicator(dot)}${page.running}</span>` : ""}
       </button>
       ${project ? `<div class="project-actions">
         <button type="button" class="project-action" data-list-action="edit-project" data-scope="${id}" data-nav="edit:${id}"
@@ -268,10 +449,10 @@ function projectRow(project, rows) {
           title="移除项目" aria-label="移除 ${escape(title)}">${glyph("trash")}</button>
       </div>` : ""}
     </div>
-    ${folded ? "" : `<div class="project-threads">
+    <div class="sidebar-fold" ${folded ? "inert" : ""}><div class="sidebar-fold-inner"><div class="project-threads">
       ${page.visible.map((row) => threadRow(row, key)).join("") || '<p class="empty">暂无线程</p>'}
       ${pager(key, page.remaining, limit > RECENT_LIMIT, "展开更多")}
-    </div>`}
+    </div></div></div>
   </div>`;
 }
 
@@ -285,12 +466,12 @@ function safeMarkdown(source) {
 }
 
 function noticesHTML(row) {
-  const current = Object.values(state.view.notices || {});
+  const current = Object.entries(state.view.notices || {});
   const status = threadStatus(row)[0];
-  const implicit = status === "approval" && !current.some((n) => n.blocking) ?
-    [{ kind: "approval", title: "Codex 正在等待",
-      text: "当前连接尚未收到请求详情。", blocking: true }] : [];
-  return [...implicit, ...current].map((card) => `<section class="callout ${escape(card.kind)}">
+  const implicit = status === "approval" && !current.some(([, card]) => card.blocking) ?
+    [["waiting", { kind: "approval", title: "Codex 正在等待",
+      text: "当前连接尚未收到请求详情。" }]] : [];
+  return [...implicit, ...current].map(([key, card]) => `<section data-render-key="notice:${escape(key)}" class="callout ${escape(card.kind)}">
     <strong>${escape(card.title)}</strong>${card.risk ? `<span class="risk">风险 ${escape(({ low: "低", medium: "中", high: "高", critical: "极高" })[card.risk] || card.risk)}</span>` : ""}
     ${card.command ? `<pre>${escape(card.command)}</pre>` : ""}
     ${card.text ? `<p>${escape(card.text)}</p>` : ""}
@@ -305,17 +486,17 @@ function turnValues() {
   });
 }
 
-function renderMessage(item) {
+function renderMessage(item, live) {
   const user = item.type === "userMessage";
   const plan = item.type === "plan";
   const images = (item.images || []).map(({ path, error }) => mediaMarkup(path, "", true, error)).join("");
-  return `<section class="message${user ? " user-message" : plan ? " plan-message" : ""}"
+  return `<section data-render-key="message:${escape(item.id)}" class="message${user ? " user-message" : plan ? " plan-message" : ""}"
       aria-label="${user ? "你" : plan ? "计划" : "Codex"}">
-    ${plan ? "<strong>计划</strong>" : ""}<div class="message-text">${safeMarkdown(item.text)}
+    ${plan ? "<strong>计划</strong>" : ""}<div class="message-text"${live && item.type === "agentMessage" ? " data-stream-text" : ""}>${safeMarkdown(item.text)}
     ${images ? `<div class="message-attachments">${images}</div>` : ""}</div></section>`;
 }
 
-function renderActivity(item, turnId) {
+function renderActivity(item, turnId, live) {
   const id = escape(`item/${turnId}/${item.id}`);
   const thinking = item.type === "reasoning";
   const command = item.type === "commandExecution";
@@ -332,21 +513,32 @@ function renderActivity(item, turnId) {
     <summary class="disclosure">${glyph("chevron")}
       <span class="disclosure-label${command ? " mono" : ""}" title="${escape(title)}">${escape(title)}</span>
       ${metadata ? `<span class="item-stat numeric">${metadata}</span>` : ""}</summary>
-    ${thinking ? `<div class="activity-output thought message-text" tabindex="0">${safeMarkdown(output)}</div>` :
-      `<pre class="activity-output" tabindex="0">${escape(output)}</pre>`}</details>`;
+    ${thinking ? `<div class="activity-output thought message-text" tabindex="0"${live ? " data-stream-text" : ""}>${safeMarkdown(output)}</div>` :
+      `<pre class="activity-output" tabindex="0"${live && item.output ? " data-stream-text" : ""}${body ? "" : " data-stream-placeholder"}>${escape(output)}</pre>`}</details>`;
 }
 
-function activityGroup(items, turnId) {
-  if (items.length === 1) return renderActivity(items[0], turnId);
+function activityGroup(items, turn) {
+  const turnId = turn.id;
+  const render = (item) => renderActivity(item, turnId, isLiveItem(turn, item));
+  if (items.length === 1) return render(items[0]);
   const id = escape(`group/${turnId}/${items[0].id}`);
   const thinking = items.filter((item) => item.type === "reasoning").length;
   const commands = items.filter((item) => item.type === "commandExecution").length;
   const changes = items.filter((item) => item.type === "fileChange").length;
   const other = items.length - thinking - commands - changes;
   const labels = [thinking && "思考", commands && `${commands} 条命令`, changes && `${changes} 次文件变更`, other && `${other} 项活动`];
-  return `<details class="activity-group" data-expand="${id}" ${state.open.has(id) ? "open" : ""}>
+  const open = state.open.has(id) || (!state.open.has("closed:" + id) &&
+    items.some((item) => state.open.has(escape(`item/${turnId}/${item.id}`))));
+  return `<details class="activity-group" data-expand="${id}" ${open ? "open" : ""}>
     <summary class="disclosure">${glyph("chevron")}<span class="disclosure-label">${labels.filter(Boolean).join(" · ")}</span></summary>
-    <div class="activity-items">${items.map((item) => renderActivity(item, turnId)).join("")}</div></details>`;
+    <div class="activity-items">${items.map(render).join("")}</div></details>`;
+}
+
+function isLiveItem(turn, item) {
+  /*
+   * 只有活跃回合中收到过增量的原条目参与渐显。成稿替换条目后自动回到普通渲染。
+   */
+  return turn.status === "inProgress" && liveItems.has(item);
 }
 
 function turnHTML(turn) {
@@ -354,14 +546,14 @@ function turnHTML(turn) {
   let activity = [];
   for (const item of Object.values(turn.items || {})) {
     if (MESSAGE_TYPES.has(item.type)) {
-      if (activity.length) output.push(activityGroup(activity, turn.id));
+      if (activity.length) output.push(activityGroup(activity, turn));
       activity = [];
-      output.push(renderMessage(item));
+      output.push(renderMessage(item, isLiveItem(turn, item)));
     } else if (item.type !== "reasoning" || reasoningText(item)) {
       activity.push(item);
     }
   }
-  if (activity.length) output.push(activityGroup(activity, turn.id));
+  if (activity.length) output.push(activityGroup(activity, turn));
   const label = { inProgress: "当前回合", completed: "已完成", failed: "失败", interrupted: "已停止" }[turn.status] || "回合";
   const time = [formatClock(turn.startedAt), duration(turn.durationMs)].filter(Boolean).join(" · ");
   output.push(`<div class="turn-meta"><span>${label}</span><span class="numeric">${escape(time)}</span></div>`);
@@ -370,7 +562,7 @@ function turnHTML(turn) {
 
 function renderStream(content) {
   const turns = turnValues();
-  if (!turns.length) return updateHTML(content, `<p class="empty">${state.loading ? "正在读取历史…" : "暂无会话记录。"}</p>`);
+  if (!turns.length) return updateMarkup(content, state.loading ? loadingMarkup("正在读取历史…") : '<p class="empty">暂无会话记录。</p>');
   let timeline = content.firstElementChild;
   let changed = timeline?.dataset.threadKey !== state.selected;
   if (changed) {
@@ -391,21 +583,26 @@ function renderStream(content) {
     node.dataset.turn = turn.id;
     previous.delete(turn.id);
     if (timeline.children[index + 1] !== node) {
-      timeline.insertBefore(node, timeline.children[index + 1] || null);
+      const before = timeline.children[index + 1] || null;
+      if (node.isConnected && timeline.moveBefore) timeline.moveBefore(node, before);
+      else timeline.insertBefore(node, before);
       changed = true;
     }
-    const focus = node.contains(document.activeElement) ? document.activeElement.closest("[data-expand]")?.dataset.expand : null;
-    const markup = turnHTML(turn);
-    if (rendered.get(node) !== markup && replaceMediaMarkup(node, markup, updateHTML)) {
-      changed = true;
-      if (focus) node.querySelector(`[data-expand="${CSS.escape(focus)}"] > summary`)?.focus({ preventScroll: true });
-    }
+    if (updateMarkup(node, turnHTML(turn))) changed = true;
   });
   for (const node of previous.values()) {
     node.remove();
     changed = true;
   }
   return changed;
+}
+
+function loadingMarkup(label) {
+  /*
+   * 历史加载时保留可读提示，并为首屏提供轻量占位。
+   */
+  return `<div class="loading-state" role="status"><p class="empty">${label}</p>
+    <div class="skeleton" aria-hidden="true"></div><div class="skeleton" aria-hidden="true"></div></div>`;
 }
 
 function reviewFiles(turn) {
@@ -422,15 +619,18 @@ function diffHTML() {
   const turns = turnValues().filter((turn) => turn.diff || Object.values(turn.items || {}).some((item) => item.changes?.length));
   const turn = turns.find((item) => item.id === state.diffTurn) || turns.at(-1);
   const files = reviewFiles(turn);
-  if (!files.length) return '<p class="empty">当前历史还没有文件变更。</p>';
+  if (!files.length) return state.loading ? loadingMarkup("正在读取历史…") : '<p class="empty">当前历史还没有文件变更。</p>';
   const totals = files.reduce((acc, file) => [acc[0] + file.added, acc[1] + file.removed], [0, 0]);
+  const occurrences = new Map();
   return `<div class="review"><div class="review-toolbar">
     <span>${files.length} 个文件</span><span class="numeric"><span class="added">+${totals[0]}</span>
     <span class="negative">−${totals[1]}</span></span>
     ${turns.length > 1 ? `<select id="diffTurn" aria-label="选择变更回合">${turns.map((item, i) =>
       `<option value="${escape(item.id)}" ${item.id === turn.id ? "selected" : ""}>${escape(formatClock(item.startedAt) || `回合 ${i + 1}`)}</option>`).join("")}</select>` : ""}
-    </div>${files.map((file, index) => {
-      const id = escape(`diff/${turn.id}/${file.path}/${index}`);
+    </div>${files.map((file) => {
+      const index = occurrences.get(file.path) || 0;
+      occurrences.set(file.path, index + 1);
+      const id = escape(`diff/${JSON.stringify([turn.id, file.path, index])}`);
       return `<details class="review-file" data-expand="${id}" ${state.open.has(id) || (files.length === 1 && !state.open.has("closed:" + id)) ? "open" : ""}>
         <summary class="disclosure">${glyph("chevron")}
           <span class="disclosure-label mono" title="${escape(file.path)}">${escape(file.path)}</span>
@@ -445,13 +645,13 @@ function diffHTML() {
 
 function queueHTML() {
   const items = state.view.queue;
-  if (!items) return '<p class="empty">尚未取得此线程的原生队列。</p>';
-  if (!items.length) return '<p class="empty">队列为空。可从底部将消息排到下一回合。</p>';
   const latest = turnValues().at(-1);
-  const paused = latest?.status === "interrupted"
-    ? '<p class="callout gap">上一回合已停止，待处理消息仍在队列中。</p>' : "";
-  return `<div class="queue-group">${paused}${items.map((item, index) => `<div class="queue-row">
-    <div class="mono muted">#${index + 1} · 等待执行</div><div>${escape(item.text)}</div></div>`).join("")}</div>`;
+  const hint = !items ? '<p class="empty">尚未取得此线程的原生队列。</p>' :
+    !items.length ? '<p class="empty">队列为空。可从底部将消息排到下一回合。</p>' :
+    latest?.status === "interrupted" ? '<p class="callout gap">上一回合已停止，待处理消息仍在队列中。</p>' : "";
+  return `<div class="queue-group">${(items || []).map((item, index) => `<div class="queue-entry" data-render-key="queue:${escape(item.id)}">
+    <div class="queue-entry-inner"><div class="queue-row"><div class="mono muted">#${index + 1} · 等待执行</div>
+    <div>${escape(item.text)}</div></div></div></div>`).join("")}${hint}</div>`;
 }
 
 function renderThread() {
@@ -460,6 +660,7 @@ function renderThread() {
   $("threadView").hidden = !row;
   $("unselected").hidden = Boolean(row);
   if (!row) {
+    displayedThread = null;
     setSpeedMenu(false);
     mediaView.hydrate(null);
     return;
@@ -467,8 +668,10 @@ function renderThread() {
   const host = state.hosts.get(row.host);
   const [kind, label] = threadStatus(row);
   const detail = $("threadTitle");
-  detail.textContent = titleOf(row);
-  detail.title = titleOf(row);
+  const title = titleOf(row);
+  if (detail.textContent !== title) detail.textContent = title;
+  if (detail.dataset.threadId !== row.id) detail.dataset.threadId = row.id;
+  detail.classList.toggle("title-sweep", titleIsRunning(kind));
   const meta = [row.host, row.cwd].filter(Boolean).join(" · ");
   $("threadMeta").textContent = meta;
   $("threadMeta").title = meta;
@@ -479,19 +682,39 @@ function renderThread() {
     const selected = tab.dataset.tab === state.tab;
     tab.setAttribute("aria-selected", String(selected));
     tab.tabIndex = selected ? 0 : -1;
-    if (tab.dataset.tab === "queue") tab.textContent = state.view.queue ? `队列 (${state.view.queue.length})` : "队列";
+    if (tab.dataset.tab === "queue") {
+      const title = state.view.queue ? `队列 (${state.view.queue.length})` : "队列";
+      if (tab.textContent !== title) tab.textContent = title;
+    }
+  }
+  const content = $("content");
+  const threadChanged = displayedThread !== state.selected;
+  const tabChanged = displayedTab !== state.tab;
+  const diffChanged = state.tab === "diff" && displayedDiff !== state.diffTurn;
+  if (threadChanged || tabChanged) {
+    for (const exit of queueExits.values()) exit.finish();
+    content.replaceChildren();
+    rendered.delete(content);
+  }
+  if (threadChanged) {
+    $("notices").replaceChildren();
+    rendered.delete($("notices"));
   }
   const gap = host?.state === "online" && host.recoveredAt && Date.now() / 1000 - host.recoveredAt < 75;
   const banner = host ? reconnectCard(host) : "";
-  updateHTML($("notices"), banner + noticesHTML(row) +
+  updateMarkup($("notices"), banner + noticesHTML(row) +
     (gap ? '<p class="callout gap">已重连并回补历史。断线期间未保存的增量可能缺失。</p>' : "") +
     (state.loadError ? `<p class="callout gap">${escape(state.loadError)}</p>` : ""));
-  const content = $("content");
   content.setAttribute("aria-labelledby", "tab-" + state.tab);
   content.dataset.tab = state.tab;
   const previousTop = content.scrollTop;
   const changed = state.tab === "stream" ? renderStream(content) :
-    updateHTML(content, state.tab === "diff" ? diffHTML() : queueHTML());
+    updateMarkup(content, state.tab === "diff" ? diffHTML() : queueHTML());
+  if (threadChanged && wide.matches) animateView($("threadView"), 5);
+  else if (!threadChanged && (tabChanged || diffChanged)) animateView(content, 4);
+  displayedThread = state.selected;
+  displayedTab = state.tab;
+  displayedDiff = state.diffTurn;
   mediaView.hydrate(row);
   if (changed || state.anchor || state.resetScroll) {
     if (state.anchor) {
@@ -521,7 +744,9 @@ function renderComposer(row, host) {
   $("prompt").disabled = !allowed;
   $("queue").disabled = !allowed || !hasPrompt || busy || state.view.queue === null;
   $("send").disabled = !allowed || !hasPrompt || busy || blocked || (running && !row.turnId);
-  $("sendLabel").textContent = running ? "引导" : "发送";
+  const sendLabel = running ? "引导" : "发送";
+  if ($("sendLabel").textContent !== sendLabel) $("sendLabel").textContent = sendLabel;
+  $("composer").dataset.running = String(running);
   $("stop").hidden = !running;
   $("stop").disabled = !allowed || !row.turnId || busy;
   const fast = $("fast");
@@ -552,8 +777,10 @@ function renderComposer(row, host) {
   $("composerModel").textContent = model;
   $("composerModel").title = model;
   const notice = $("notice");
-  notice.textContent = state.notice;
-  notice.classList.toggle("error", state.noticeError);
+  if (state.notice) {
+    if (notice.textContent !== state.notice) notice.textContent = state.notice;
+    notice.classList.toggle("error", state.noticeError);
+  }
   notice.hidden = !state.notice;
 }
 
@@ -565,11 +792,13 @@ function report(message, error = false) {
 
 function setSpeedMenu(open) {
   $("fastOptions").hidden = !open;
+  $("fastOptions").inert = !open;
   $("fast").setAttribute("aria-expanded", String(open));
 }
 
 function setTab(tab) {
   if (tab === state.tab) return;
+  hideThreadTooltip();
   if (state.tab === "stream") state.streamTop = $("content").scrollTop;
   state.tab = tab;
   state.resetScroll = true;
@@ -579,6 +808,7 @@ function setTab(tab) {
 function selectThread(key, focusTitle = false) {
   const row = state.rows.get(key);
   if (!row) return;
+  hideThreadTooltip();
   if (state.selected !== key) {
     state.selected = key;
     state.view = blank();
@@ -660,6 +890,7 @@ function applyDetail(event) {
     else if (event.kind === "item") turn.items[event.item.id] = structuredClone(event.item);
     else {
       const item = turn.items[event.itemId] || (turn.items[event.itemId] = { id: event.itemId, type: event.type });
+      liveItems.add(item);
       if (event.index == null) item[event.field] = (item[event.field] || "") + event.suffix;
       else {
         const parts = item[event.field] || (item[event.field] = []);
@@ -1038,7 +1269,11 @@ $("content").addEventListener("click", (event) => {
   if (event.target.closest("[data-older]")) void loadThread("older");
 });
 $("content").addEventListener("change", (event) => {
-  if (event.target.id === "diffTurn") { state.diffTurn = event.target.value; paint(); }
+  if (event.target.id === "diffTurn") {
+    hideThreadTooltip();
+    state.diffTurn = event.target.value;
+    paint();
+  }
 });
 $("content").addEventListener("scroll", () => {
   const c = $("content");

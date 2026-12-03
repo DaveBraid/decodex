@@ -102,6 +102,8 @@ cp -r skills/decodex ~/.gemini/config/skills/decodex
   两者均可拖动进度。普通文件交给系统浏览器下载。读取范围为会话工作目录或该会话明确引用的文件，
   凭据路径始终屏蔽。SSH 文件缓存在 `~/.decodex/cache/media`，离线仍可读取已缓存副本。
   所有主机共用 500 MiB 缓存，单图上限 20 MiB，视频或普通文件上限 200 MiB。
+- **v2.1.0 界面动效。** 控件和视图切换支持减少动态效果设置。运行中标题带扫光，
+  流式新增文字渐显。悬停标题时，鼠标旁显示完整线程 ID。以秒为单位的耗时四舍五入到整数。
 
 依赖及许可见[插件第三方声明](plugins/decodex-panel/THIRD_PARTY_NOTICES.md)。
 
