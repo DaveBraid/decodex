@@ -180,7 +180,7 @@ a { color: var(--link); text-underline-offset: 2px; }
 .thread-state.running, .added { color: var(--success); }
 .thread-state.approval, .thread-state.question { color: var(--warning); }
 .thread-state.guardian, .thread-state.error, .negative { color: var(--error); }
-.chip-fast { display: inline-flex; align-items: center; color: var(--link); }
+.chip-fast { display: inline-flex; align-items: center; color: var(--warning); }
 .chip-fast .icon { width: 13px; height: 13px; }
 .more {
   width: 100%; min-height: 32px; margin-top: 7px; border-radius: 7px;
@@ -387,7 +387,7 @@ details[open] > .disclosure .icon { transform: rotate(90deg); }
   color: var(--muted-foreground); background: var(--background); font-size: 12px;
 }
 .review-toolbar select { margin-inline-start: auto; max-width: 100%; }
-.review-toolbar select, .speed-menu select {
+.review-toolbar select {
   padding: 3px 5px; border: 1px solid var(--card-border); border-radius: 6px; background: var(--card); font-size: 12px;
 }
 .review-file { min-width: 0; border-bottom: 1px solid var(--border); }
@@ -438,19 +438,36 @@ details[open] > .disclosure .icon { transform: rotate(90deg); }
   display: grid; place-items: center; width: 29px; height: 29px; padding: 0;
   border-radius: 7px; color: var(--muted-foreground);
 }
-.speed-button:hover:not(:disabled), .speed-button[aria-expanded="true"],
-.composer-right .stop:hover:not(:disabled) { background: var(--hover); }
-.speed-button[aria-pressed="true"] {
-  color: var(--link); background: color-mix(in srgb, var(--link) 11%, var(--card));
+.speed-button { position: relative; }
+.speed-button:hover:not(:disabled), .composer-right .stop:hover:not(:disabled) { background: var(--hover); }
+.speed-button:is([data-mode="thread"], [data-mode="turn"]) { color: var(--warning); }
+.chip-fast .icon, .speed-button:is([data-mode="thread"], [data-mode="turn"]) .icon {
+  fill: currentColor; stroke: none;
 }
+.speed-button[data-mode="thread"] {
+  border: 1px solid color-mix(in srgb, var(--warning) 32%, transparent);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.speed-once { display: none; }
+.speed-button[data-mode="turn"] .speed-once {
+  position: absolute; inset-inline-end: 1px; bottom: 1px; display: grid; place-items: center;
+  width: 11px; height: 11px; border-radius: 50%;
+  color: var(--card); background: var(--warning); font: 700 8px/1 var(--mono);
+}
+.speed-button:disabled { pointer-events: none; }
+.speed-button[data-switching="true"] { opacity: .82; }
 .speed-menu {
-  z-index: 3; position: absolute; inset-inline-start: 0; bottom: calc(100% + 8px);
-  width: min(218px, calc(100vw - 36px)); padding: 5px; display: grid; gap: 3px;
-  border: 1px solid var(--card-border); border-radius: 9px; background: var(--card); box-shadow: var(--shadow);
+  position: absolute; z-index: 3; inset-inline-start: 0; bottom: calc(100% + 5px);
+  display: grid; gap: 2px; min-width: 80px; padding: 3px;
+  border: 1px solid var(--card-border); border-radius: 8px; background: var(--card); box-shadow: var(--shadow);
 }
-.speed-menu button, .speed-menu label { padding: 3px 6px; border-radius: 6px; font-size: 12px; text-align: start; }
+.speed-menu button { width: 100%; padding: 2px 8px; border-radius: 5px; text-align: start; }
 .speed-menu button:hover:not(:disabled) { background: var(--hover); }
-.speed-menu label { display: flex; align-items: center; justify-content: space-between; gap: 5px; color: var(--muted-foreground); }
+.speed-menu button:disabled { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .speed-button[data-switching="true"] { animation: speed-switching 1.4s ease-in-out infinite alternate; }
+}
+@keyframes speed-switching { from { opacity: .82; } to { opacity: .43; } }
 .control-notice { padding: 0 10px 6px; font-size: 12px; color: var(--muted-foreground); overflow-wrap: anywhere; }
 .control-notice.error { color: var(--error); }
 

@@ -632,7 +632,7 @@ class AppServerClient:
         info = self.request(
             "initialize",
             {
-                "clientInfo": {"name": "decodex", "version": "2.0.1"},
+                "clientInfo": {"name": "decodex", "version": "2.0.2"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout=15.0,

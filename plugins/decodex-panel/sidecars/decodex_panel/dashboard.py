@@ -551,7 +551,7 @@ class Dashboard:
         if row.get("waiting") or row.get("guardian"):
             self.update_notice_flags(host, thread_id)
 
-    def guardian_cache(self, thread_id, name):
+    def cli_cache(self, thread_id, name):
         '''
         只读单个会话的 CLI 缓存。区分已确认不存在和暂时无法读取。
         '''
@@ -566,11 +566,28 @@ class Dashboard:
         except (OSError, ValueError):
             return False
 
+    def sync_cli_turn_tier(self, host, thread_id):
+        '''
+        读取 CLI 的单回合覆盖，只将与当前主机、线程和活动回合匹配的档位写入摘要。
+        输入主机和线程 ID，无返回值。
+        '''
+        meta = self.cli_cache(thread_id, "meta.json")
+        if not isinstance(meta, dict) or meta.get("host") != host or meta.get("threadId") != thread_id:
+            return
+        tier = meta.get("turnServiceTier")
+        turn_id = meta.get("turnServiceTierTurnId")
+        if tier not in ("priority", "default") or not turn_id:
+            return
+        with self.cond:
+            row = self.rows.get((host, thread_id), {})
+            if row.get("turnId") == turn_id:
+                self.row(host, thread_id, onceTurn=turn_id, onceTier=tier)
+
     def guardian_receipts(self, host, thread_id):
         '''
         返回 CLI 已确认放行的回合和审查 ID。
         '''
-        entries = self.guardian_cache(thread_id, "guardian_approvals.json")
+        entries = self.cli_cache(thread_id, "guardian_approvals.json")
         if not isinstance(entries, list):
             return set()
         return {(entry.get("turnId"), entry["reviewId"]) for entry in entries if isinstance(entry, dict)
@@ -581,7 +598,7 @@ class Dashboard:
         '''
         返回 CLI 缓存是否确认不存在，以及可与当前提示精确比对的回合、审查键。
         '''
-        pending = self.guardian_cache(thread_id, "pending_guardian.json")
+        pending = self.cli_cache(thread_id, "pending_guardian.json")
         if isinstance(pending, dict) and pending.get("host") == host and pending.get("method") in {
             "item/autoApprovalReview/completed", "autoApprovalReview/strictReviewRequired",
         }:
@@ -1043,7 +1060,8 @@ class Host:
         监控活动线程，对首次订阅和重连线程恢复近期历史及队列。
         '''
         board = self.dashboard
-        for thread_id in board.active_threads(self.name) - self.subscribed:
+        active = board.active_threads(self.name)
+        for thread_id in active - self.subscribed:
             try:
                 self.resume(wire, thread_id)
                 self.history(wire, thread_id)
@@ -1052,6 +1070,9 @@ class Host:
                     board.emit("refresh", host=self.name, threadId=thread_id)
             except RpcError:
                 continue
+        # CLI 在 turn/start 返回后才写覆盖值，每次轮询补读活动回合。
+        for thread_id in active:
+            board.sync_cli_turn_tier(self.name, thread_id)
         with self.lock:
             queue_ids, self.dirty_queue = self.dirty_queue, set()
         for thread_id in queue_ids:

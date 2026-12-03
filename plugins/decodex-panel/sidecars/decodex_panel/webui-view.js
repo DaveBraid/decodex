@@ -57,11 +57,10 @@ function parseUnifiedDiff(diff = "", fallbackPath = "") {
 }
 
 function fastMode(row, host) {
-  // 缓存和待发送的下回合选项都不能点亮闪电。
   if (!row?.tierConfirmed || host?.state !== "online") return "off";
-  if (row.turnId && row.onceTurn === row.turnId)
-    return row.onceTier === "priority" ? "turn" : "off";
-  return row.tier === "priority" ? "thread" : "off";
+  // 按钮控制线程默认，常驻开启时优先显示该档位。
+  if (row.tier === "priority") return "thread";
+  return row.turnId && row.onceTurn === row.turnId && row.onceTier === "priority" ? "turn" : "off";
 }
 
 const RECENT_LIMIT = 4;

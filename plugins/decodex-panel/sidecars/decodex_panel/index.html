@@ -93,20 +93,16 @@
             <textarea id="prompt" rows="2" maxlength="65536" placeholder="给 Codex 发消息…"></textarea>
             <div class="composer-footer">
               <div class="composer-left">
-                <div class="speed-control">
-                  <button id="fast" class="speed-button" type="button" aria-controls="fastOptions" aria-expanded="false"
-                          aria-pressed="false" data-mode="off" aria-label="速度：关闭" title="速度：关闭">
+                <div id="fastControl" class="speed-control">
+                  <button id="fast" class="speed-button" type="button" data-mode="unavailable" aria-pressed="false"
+                          aria-controls="fastOptions" aria-expanded="false"
+                          aria-label="速度档位尚未确认，暂不可切换" disabled>
                     <svg class="icon" aria-hidden="true"><use href="#icon-bolt"></use></svg>
+                    <span class="speed-once" aria-hidden="true">1</span>
                   </button>
-                  <div id="fastOptions" class="speed-menu" role="group" aria-label="速度设置" hidden>
-                    <button id="defaultFast" type="button">开启线程默认</button>
-                    <label for="once">下回合
-                      <select id="once">
-                        <option value="">沿用线程默认</option>
-                        <option value="priority">仅下回合加速</option>
-                        <option value="default">仅下回合标准</option>
-                      </select>
-                    </label>
+                  <div id="fastOptions" class="speed-menu" role="group" aria-label="Fast 速度选项" hidden>
+                    <button id="fastAlways" type="button">常开</button>
+                    <span id="fastOnceOption"><button id="fastOnce" type="button">仅一次</button></span>
                   </div>
                 </div>
                 <span id="composerModel" class="composer-model mono muted"></span>

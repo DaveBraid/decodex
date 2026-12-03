@@ -139,6 +139,26 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(worker.rpc.call.call_args.args[1]["serviceTierForTurn"], "priority")
         self.assertEqual(self.board.rows[("local", "thread")]["onceTurn"], "turn")
 
+    def test_cli_turn_override_syncs_only_to_matching_active_turn(self):
+        '''
+        覆盖 CLI 在回合开始通知之后写缓存的情况，并拒绝其他主机和旧回合。
+        '''
+        worker = self.board.workers["local"]
+        worker.subscribed.add("thread")
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        path = CORE["DECODEX_HOME"] / "threads" / "thread" / "meta.json"
+        path.parent.mkdir(parents=True)
+        meta = {"host": "local", "threadId": "thread", "turnServiceTier": "priority",
+                "turnServiceTierTurnId": "turn"}
+        for mismatch in ({"host": "other"}, {"threadId": "other"}, {"turnServiceTierTurnId": "old"}):
+            path.write_text(json.dumps({**meta, **mismatch}), encoding="utf-8")
+            worker.sync_active(None)
+            self.assertNotIn("onceTier", self.board.rows[("local", "thread")])
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        worker.sync_active(None)
+        row = self.board.rows[("local", "thread")]
+        self.assertEqual((row["onceTurn"], row["onceTier"]), ("turn", "priority"))
+
     def test_partial_settings_notification_does_not_confirm_fast(self):
         '''
         只更新模型的通知不会给旧快照中的加速状态补确认。
@@ -1136,16 +1156,16 @@ assert.equal(observed[0], video);
 
     def test_composer_icon_buttons_have_accessible_labels(self):
         '''
-        闪电按钮初始关闭。闪电和停止按钮均有可访问标签，正文只显示 SVG。
+        闪电按钮初始禁用，闪电和停止按钮均有可访问标签。
         '''
         markup = (PANEL / "index.html").read_text(encoding="utf-8")
         button = re.search(r'<button id="fast"([^>]*)>(.*?)</button>', markup, re.S)
         self.assertIsNotNone(button)
         self.assertIn('aria-pressed="false"', button[1])
-        self.assertIn('data-mode="off"', button[1])
-        self.assertIn('title="速度：关闭"', button[1])
+        self.assertIn('data-mode="unavailable"', button[1])
+        self.assertIn('aria-label="速度档位尚未确认，暂不可切换"', button[1])
+        self.assertIn("disabled", button[1])
         self.assertIn('href="#icon-bolt"', button[2])
-        self.assertEqual(re.sub("<[^>]+>", "", button[2]).strip(), "")
         stop = re.search(r'<button id="stop"([^>]*)>(.*?)</button>', markup, re.S)
         self.assertIsNotNone(stop)
         self.assertIn('title="停止当前回合"', stop[1])
@@ -1160,8 +1180,7 @@ assert.equal(observed[0], video);
         '''
         app = (PANEL / "app.js").read_text(encoding="utf-8")
         self.run_view('''
-const state = { connected: true, view: { queue: [] }, once: new Map() };
-const FAST_LABELS = { off: "关闭" };
+const state = { connected: true, view: { queue: [] }, fastQueued: new Set() };
 const elements = new Map();
 const $ = id => {
   if (!elements.has(id)) elements.set(id, {
@@ -1169,7 +1188,8 @@ const $ = id => {
   });
   return elements.get(id);
 };
-''' + app[app.index("function renderComposer("):app.index("function report(")] + '''
+''' + app[app.index("const FAST_TITLES"):app.index("const MESSAGE_TYPES")]
+            + app[app.index("function renderComposer("):app.index("function setTab(")] + '''
 const online = { state: "online" };
 $("prompt").value = "示例";
 renderComposer({}, online);
@@ -1182,7 +1202,144 @@ assert.equal($("stop").disabled, true);
 renderComposer({ turnId: "turn" }, online);
 assert.equal($("sendLabel").textContent, "引导");
 assert.equal($("stop").disabled, false);
+const standard = { tierConfirmed: true, tier: "default", fastAvailable: true };
+renderComposer(standard, online);
+assert.equal($("fast").dataset.mode, "off");
+assert.equal($("fast").title, "标准速度 · 点击选择 Fast");
+assert.equal($("fast").disabled, false);
+renderComposer({ ...standard, tier: "priority" }, online);
+assert.equal($("fast").dataset.mode, "thread");
+assert.equal($("fast").title, "Fast 已开启 · 点击关闭");
+renderComposer({ ...standard, turnId: "a", onceTurn: "a", onceTier: "priority" }, online);
+assert.equal($("fast").dataset.mode, "turn");
+assert.match($("fast").title, /结束后恢复标准/);
+renderComposer(standard, { state: "offline" });
+assert.equal($("fast").dataset.mode, "unavailable");
+assert.equal($("fast").disabled, true);
+assert.equal($("fastControl").title, "主机离线，暂不可切换");
+renderComposer({ ...standard, tierConfirmed: false }, online);
+assert.equal($("fast").title, "速度档位尚未确认，暂不可切换");
+renderComposer({ ...standard, fastAvailable: false }, online);
+assert.equal($("fast").disabled, true);
+assert.equal($("fast").title, "当前模型暂不支持 Fast");
+state.action = "fast";
+renderComposer(standard, online);
+assert.equal($("fast").dataset.switching, "true");
+assert.equal($("fast").disabled, true);
+assert.equal($("fast").title, "正在切换速度档位…");
 ''')
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行纯前端测试")
+    def test_fast_menu_toggle_send_and_error(self):
+        '''
+        执行实际菜单事件、渲染和请求逻辑，核对一次性档位的完整生命周期。
+        '''
+        markup, app, css = ((PANEL / name).read_text(encoding="utf-8")
+                            for name in ("index.html", "app.js", "style.css"))
+        menu = markup.split('id="fastOptions"', 1)[1].split('</div>', 1)[0]
+        self.assertEqual(re.findall(r'<button[^>]*>([^<]+)</button>', menu), ["常开", "仅一次"])
+        self.assertNotIn("<select", menu)
+        self.assertIn('<span class="speed-once" aria-hidden="true">1</span>', markup)
+        self.assertIn('.speed-button[data-mode="turn"] .speed-once', css)
+        self.assertIn('.speed-button[data-switching="true"]', css)
+        self.run_view(r"""
+const online = {state: "online"};
+const standard = {host: "local", id: "a", tier: "default", tierConfirmed: true, fastAvailable: true};
+const state = {connected: true, selected: "a", rows: new Map([["a", standard]]),
+  hosts: new Map([["local", online]]), drafts: new Map(), fastQueued: new Set(), view: {queue: []}};
+const calls = [], elements = new Map();
+let resolve, reject;
+const $ = id => {
+  if (!elements.has(id)) elements.set(id, {
+    value: "", dataset: {}, setAttribute() {}, classList: {toggle() {}}, focus() {},
+    addEventListener(event, handler) { assert.equal(event, "click"); this.click = handler; },
+  });
+  return elements.get(id);
+};
+$("fastOptions").hidden = true;
+const render = () => renderComposer(state.rows.get("a"), online);
+const paint = () => render();
+const json = (path, body) => {
+  calls.push({path, body});
+  return new Promise((ok, fail) => { resolve = ok; reject = fail; });
+};
+""" + app[app.index("const FAST_TITLES"):app.index("const MESSAGE_TYPES")]
+            + app[app.index("function renderComposer("):app.index("function setTab(")]
+            + app[app.index("async function control("):app.index("function resetSidebarPages(")]
+            + app[app.index('$("fast").addEventListener'):app.index("wide.addEventListener")] + r"""
+(async () => {
+  render();
+  $("fast").click();
+  assert.equal($("fastOptions").hidden, false);
+  assert.equal(calls.length, 0);
+  $("fast").click();
+  assert.equal($("fastOptions").hidden, true);
+  $("fast").click();
+  $("fastOnce").click();
+  assert.equal($("fastOptions").hidden, true);
+  assert.equal($("fast").dataset.mode, "turn");
+  assert.equal(calls.length, 0);
+  $("fast").click();
+  assert.equal($("fast").dataset.mode, "off");
+  assert.equal($("fastOptions").hidden, true);
+  assert.equal(calls.length, 0);
+
+  $("fast").click();
+  $("fastOnce").click();
+  $("prompt").value = "测试";
+  const send = control("send");
+  assert.equal(calls.at(-1).body.once, "priority");
+  reject(new Error("发送失败"));
+  await send;
+  assert.equal($("fast").dataset.mode, "turn");
+  const retry = control("send");
+  assert.equal(calls.at(-1).body.once, "priority");
+  state.rows.set("a", {...standard, turnId:"one", onceTurn:"one", onceTier:"priority"});
+  resolve({turnId:"one"});
+  await retry;
+  assert.equal(state.fastQueued.has("a"), false);
+  assert.equal($("fast").dataset.mode, "turn");
+  $("fast").click();
+  assert.equal($("fastOptions").hidden, true);
+  assert.equal(calls.length, 2);
+  state.rows.set("a", standard);
+  render();
+  assert.equal($("fast").dataset.mode, "off");
+
+  state.rows.set("a", {...standard, turnId: "two"});
+  render();
+  $("fast").click();
+  assert.equal($("fastOnce").disabled, true);
+  assert.equal($("fastOnceOption").title, "空闲发送时可用");
+  $("fastOnce").click();
+  assert.equal(state.fastQueued.has("a"), false);
+  $("fastAlways").click();
+  assert.equal($("fastOptions").hidden, true);
+  assert.equal(calls.at(-1).path, "/api/control");
+  assert.equal(calls.at(-1).body.action, "fast");
+  assert.equal(calls.at(-1).body.enabled, true);
+  assert.equal($("fast").dataset.switching, "true");
+  $("fast").click();
+  assert.equal(calls.length, 3);
+  resolve({tier:"priority"});
+  await Promise.resolve();
+  assert.equal(state.notice, "");
+  assert.equal($("fast").dataset.mode, "thread");
+  $("fast").click();
+  assert.equal($("fastOptions").hidden, true);
+  assert.equal(calls.at(-1).body.enabled, false);
+  reject(new Error("档位更新失败"));
+  await Promise.resolve();
+  assert.equal($("fast").dataset.mode, "thread");
+  assert.equal(state.notice, "档位更新失败");
+  assert.equal(state.noticeError, true);
+  $("fast").click();
+  resolve({tier:"default"});
+  await Promise.resolve();
+  assert.equal(state.notice, "");
+  assert.equal($("fast").dataset.mode, "off");
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行纯前端测试")
     def test_fast_confirmation_and_unified_diff(self):
@@ -1202,7 +1359,7 @@ vm.runInContext(`
   assert.equal(fastMode({ tier: "priority" }, online), "off");
   assert.equal(fastMode(confirmed, { state: "offline" }), "off");
   assert.equal(fastMode(confirmed, online), "thread");
-  assert.equal(fastMode({ ...confirmed, turnId: "a", onceTurn: "a", onceTier: "default" }, online), "off");
+  assert.equal(fastMode({ ...confirmed, turnId: "a", onceTurn: "a", onceTier: "default" }, online), "thread");
   assert.equal(fastMode({ ...confirmed, tier: "default", turnId: "a", onceTurn: "a", onceTier: "priority" }, online), "turn");
   assert.equal(fastMode({ ...confirmed, tier: "default", turnId: "b", onceTurn: "a", onceTier: "priority" }, online), "off");
   const [file] = parseUnifiedDiff(["diff --git a/src/a.js b/src/a.js", "--- a/src/a.js", "+++ b/src/a.js",

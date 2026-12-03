@@ -11,7 +11,11 @@ const wide = matchMedia("(min-width: 760px)");
 const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
 const markdown = window.markdownit({ html: false, linkify: false });
 const glyph = (name) => `<svg class="icon" aria-hidden="true"><use href="#icon-${name}"></use></svg>`;
-const FAST_LABELS = { off: "关闭", thread: "线程默认", turn: "仅本回合" };
+const FAST_TITLES = {
+  off: "标准速度 · 点击选择 Fast",
+  thread: "Fast 已开启 · 点击关闭",
+  turn: "仅本回合 Fast · 结束后恢复标准",
+};
 const MESSAGE_TYPES = new Set(["userMessage", "agentMessage", "plan"]);
 const PROJECT_ICONS = { folder: "文件夹", book: "文档", terminal: "终端", function: "代码",
   flask: "实验", globe: "网络", wrench: "工具", plant: "生长" };
@@ -53,7 +57,7 @@ const state = {
   hosts: new Map(), rows: new Map(), projects: [], filter: "", selected: null, inside: false,
   ...sidebarDefaults(), projectModal: null,
   tab: "stream", view: blank(), viewCursor: 0, loading: null, loadError: "", titleFocus: false,
-  drafts: new Map(), once: new Map(), open: new Set(), follow: true, anchor: null, streamTop: 0, diffTurn: null,
+  drafts: new Map(), fastQueued: new Set(), open: new Set(), follow: true, anchor: null, streamTop: 0, diffTurn: null,
   notice: "", noticeError: false, action: null, ready: false,
 };
 const rendered = new WeakMap();
@@ -221,7 +225,7 @@ function threadRow(row, scope, project) {
         ${projectIcon(project.marker)}<span class="thread-project-name">${escape(project.title)}</span></span>` : ""}
       <span class="host-tag mono" title="${escape(row.host)}">${escape(row.host)}</span>
       ${row.model ? `<span class="model-tag mono muted" title="${labelModel(row)}">${labelModel(row)}</span>` : ""}
-      ${fast !== "off" ? `<span class="chip-fast" title="速度：${FAST_LABELS[fast]}">${glyph("bolt")}</span>` : ""}
+      ${fast !== "off" ? `<span class="chip-fast" title="速度：${fast === "thread" ? "线程默认 Fast" : "仅本回合 Fast"}">${glyph("bolt")}</span>` : ""}
       <span class="thread-state muted ${kind}">${label}</span></span>
   </button>`;
 }
@@ -456,6 +460,7 @@ function renderThread() {
   $("threadView").hidden = !row;
   $("unselected").hidden = Boolean(row);
   if (!row) {
+    setSpeedMenu(false);
     mediaView.hydrate(null);
     return;
   }
@@ -519,20 +524,30 @@ function renderComposer(row, host) {
   $("sendLabel").textContent = running ? "引导" : "发送";
   $("stop").hidden = !running;
   $("stop").disabled = !allowed || !row.turnId || busy;
-  const mode = fastMode(row, host);
   const fast = $("fast");
-  fast.dataset.mode = mode;
-  fast.setAttribute("aria-pressed", String(mode !== "off"));
-  fast.title = "速度：" + FAST_LABELS[mode];
+  const mode = fastMode(row, host);
+  const queued = mode === "off" && state.fastQueued.has(state.selected);
+  let unavailable = "";
+  if (!state.connected) unavailable = "面板连接中断，暂不可切换";
+  else if (host?.state !== "online") unavailable = "主机离线，暂不可切换";
+  else if (!allowed) unavailable = "当前线程只读，暂不可切换";
+  else if (!row.tierConfirmed) unavailable = "速度档位尚未确认，暂不可切换";
+  else if (!row.fastAvailable && mode !== "thread") unavailable = "当前模型暂不支持 Fast";
+  const switching = state.action === "fast";
+  fast.dataset.mode = unavailable ? "unavailable" : queued ? "turn" : mode;
+  fast.dataset.switching = String(switching);
+  fast.setAttribute("aria-busy", String(switching));
+  fast.setAttribute("aria-pressed", String(queued || mode !== "off"));
+  fast.disabled = Boolean(unavailable) || busy;
+  fast.title = switching ? "正在切换速度档位…" : unavailable ||
+    (queued ? "下次发送仅一次 Fast · 点击取消" : FAST_TITLES[mode]);
   fast.setAttribute("aria-label", fast.title);
-  fast.disabled = !allowed;
-  if (fast.disabled) setSpeedMenu(false);
-  const defaultActive = row.tierConfirmed && row.tier === "priority";
-  $("defaultFast").textContent = defaultActive ? "关闭线程默认" : "开启线程默认";
-  $("defaultFast").disabled = !allowed || busy || (!row.fastAvailable && !defaultActive);
-  $("once").disabled = !allowed || running || busy;
-  $("once").querySelector('option[value="priority"]').disabled = !row.fastAvailable;
-  $("once").value = state.once.get(state.selected) || "";
+  // 禁用按钮不接收指针事件，外层仍可显示原因。
+  $("fastControl").title = fast.disabled ? fast.title : "";
+  $("fastOnce").disabled = running;
+  $("fastOnceOption").title = running ? "空闲发送时可用" : "";
+  $("fastOnce").setAttribute("aria-description", $("fastOnceOption").title);
+  if (fast.disabled || queued || mode !== "off") setSpeedMenu(false);
   const model = [row.model, row.reasoningEffort].filter(Boolean).join(" · ");
   $("composerModel").textContent = model;
   $("composerModel").title = model;
@@ -548,17 +563,17 @@ function report(message, error = false) {
   paint();
 }
 
+function setSpeedMenu(open) {
+  $("fastOptions").hidden = !open;
+  $("fast").setAttribute("aria-expanded", String(open));
+}
+
 function setTab(tab) {
   if (tab === state.tab) return;
   if (state.tab === "stream") state.streamTop = $("content").scrollTop;
   state.tab = tab;
   state.resetScroll = true;
   paint();
-}
-
-function setSpeedMenu(open) {
-  $("fastOptions").hidden = !open;
-  $("fast").setAttribute("aria-expanded", String(open));
 }
 
 function selectThread(key, focusTitle = false) {
@@ -670,7 +685,7 @@ function receive(event) {
     for (const [key, row] of state.rows) {
       if (row.host === event.host) {
         state.rows.delete(key);
-        state.once.delete(key);
+        state.fastQueued.delete(key);
         state.drafts.delete(key);
       }
     }
@@ -679,7 +694,10 @@ function receive(event) {
   if (event.kind === "thread" && state.hosts.has(event.thread.host))
     state.rows.set(keyOf(event.thread.host, event.thread.id), event.thread);
   const key = keyOf(event.host, event.threadId);
-  if (event.kind === "remove") state.rows.delete(key);
+  if (event.kind === "remove") {
+    state.rows.delete(key);
+    state.fastQueued.delete(key);
+  }
   if (state.selected && !state.rows.has(state.selected)) {
     state.selected = null;
     state.loading = null;
@@ -801,30 +819,36 @@ async function requestHost(host, path) {
   catch (error) { report(error.message, true); }
 }
 
-async function control(action) {
+async function control(action, enabled) {
   const row = state.rows.get(state.selected);
   if (!row || state.action) return;
   const key = state.selected;
   const value = $("prompt").value.trim();
   const body = { host: row.host, id: row.id, action, turnId: row.turnId, text: value };
-  if (action === "send" && state.once.has(key)) body.once = state.once.get(key);
-  if (action === "fast") body.enabled = !(row.tierConfirmed && row.tier === "priority");
+  if (action === "fast") {
+    if ($("fast").disabled) return;
+    body.enabled = enabled;
+  }
+  if (action === "send" && state.fastQueued.has(key) && row.tier !== "priority") body.once = "priority";
   state.action = action;
   report("");
   try {
-    await json("/api/control", body);
+    const result = await json("/api/control", body);
+    // 回读已确认的档位，同时让先到的服务端事件优先。
+    if (action === "fast" && state.rows.get(key) === row) {
+      state.rows.set(key, { ...row, tier: result.tier });
+    }
+    if (action === "send" || action === "fast") state.fastQueued.delete(key);
     if (["send", "steer", "queue"].includes(action)) {
       if ((state.drafts.get(key) || "").trim() === value) {
         state.drafts.delete(key);
         if (state.selected === key) $("prompt").value = "";
       }
-      if (action === "send") state.once.delete(key);
     }
-    if (state.selected === key) {
-      if (action === "fast") setSpeedMenu(false);
+    if (state.selected === key && action !== "fast") {
       report({
         send: "已发送", steer: "已插入当前回合", queue: "已加入原生队列",
-        interrupt: "已请求停止", fast: "线程默认档位已确认",
+        interrupt: "已请求停止",
       }[action]);
     }
   } catch (error) {
@@ -977,9 +1001,9 @@ $("threads").addEventListener("click", (event) => {
   paint();
 });
 document.addEventListener("click", (event) => {
+  if (!event.target.closest("#fastControl")) setSpeedMenu(false);
   const reconnect = event.target.closest("[data-reconnect]");
   if (reconnect) void requestHost(reconnect.dataset.reconnect, "/api/reconnect");
-  if (!event.target.closest(".speed-control")) setSpeedMenu(false);
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !$("fastOptions").hidden) {
@@ -1045,12 +1069,33 @@ $("composer").addEventListener("submit", (event) => {
 });
 $("queue").addEventListener("click", () => void control("queue"));
 $("stop").addEventListener("click", () => void control("interrupt"));
-$("defaultFast").addEventListener("click", () => void control("fast"));
-$("fast").addEventListener("click", () => setSpeedMenu($("fastOptions").hidden));
-$("once").addEventListener("change", () => {
-  const chosen = $("once").value;
-  if (chosen) state.once.set(state.selected, chosen);
-  else state.once.delete(state.selected);
+$("fast").addEventListener("click", () => {
+  const row = state.rows.get(state.selected);
+  if (!row || state.action || $("fast").disabled) return;
+  const host = state.hosts.get(row.host);
+  const mode = fastMode(row, host);
+  if (mode === "thread") {
+    void control("fast", false);
+  } else if (mode === "off" && state.fastQueued.delete(state.selected)) {
+    renderComposer(row, host);
+  } else if (mode === "off") {
+    setSpeedMenu($("fastOptions").hidden);
+  }
+  // 活动回合已按一次性档位发出，线程默认仍为标准。
+});
+$("fastAlways").addEventListener("click", () => {
+  if ($("fastOptions").hidden) return;
+  setSpeedMenu(false);
+  void control("fast", true);
+});
+$("fastOnce").addEventListener("click", () => {
+  const row = state.rows.get(state.selected);
+  if (!row || state.action || $("fastOptions").hidden || $("fast").disabled) return;
+  if (row.turnId || row.status?.type === "active") return;
+  state.fastQueued.add(state.selected);
+  setSpeedMenu(false);
+  renderComposer(row, state.hosts.get(row.host));
+  $("fast").focus();
 });
 wide.addEventListener("change", () => {
   if (wide.matches && !state.selected) selectFirst();
