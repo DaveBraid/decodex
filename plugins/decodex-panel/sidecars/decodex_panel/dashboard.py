@@ -150,6 +150,33 @@ def question_summary(value):
     return text(value, 2400)
 
 
+def is_text_question(item):
+    '''
+    输入 agentMessage，识别结构化提问、提问标记或带问句的中途消息。
+    '''
+    message = item.get("text") or ""
+    return (bool(item.get("questions")) or "[ASK_USER]" in message
+            or CORE["is_mid_turn_question_item"]({**item, "delivery": None})
+            or (item.get("phase") == "commentary" or item.get("delivery") == "async")
+            and message.rstrip().endswith(("?", "？")))
+
+
+def answered_items(items):
+    '''
+    输入按回合顺序排列的 item 字典，输出最后一次用户输入之前的 item ID。
+    '''
+    last_reply = max((i for i, item in enumerate(items.values()) if item["type"] == "userMessage"), default=0)
+    return set(list(items)[:last_reply])
+
+
+def answered_question(key, card, answered=None):
+    '''
+    判断非阻塞提问是否位于已回答范围。收到新实时输入时范围为本回合全部旧提问。
+    '''
+    return (card["kind"] == "question" and not card["blocking"]
+            and (answered is None or (card.get("itemId") or key.removeprefix("async:")) in answered))
+
+
 def new_view():
     '''
     创建某主机上一个线程的空详情，队列未知时使用 null。
@@ -225,12 +252,22 @@ class Dashboard:
                 if key not in self.internal_threads:
                     self.views[key] = entry["view"]
             for key, row in self.rows.items():
-                if (row.get("status") or {}).get("type") in INACTIVE:
+                inactive = (row.get("status") or {}).get("type") in INACTIVE
+                view = self.views.get(key, {})
+                notices = view.get("notices", {})
+                if inactive:
                     row.update(waiting=False, guardian=False, turnId=None, startedAt=None)
-                    notices = self.views.get(key, {}).get("notices", {})
-                    for label in list(notices):
-                        if label.startswith(("guardian:", "request:")):
-                            notices.pop(label)
+                for label, card in list(notices.items()):
+                    turn_id = card.get("turnId")
+                    turn = view.get("turns", {}).get(turn_id, {})
+                    if ((inactive and label.startswith(("guardian:", "request:")))
+                            or answered_question(label, card) and (
+                                inactive or turn.get("status") in TERMINAL
+                                or (row.get("turnId") and turn_id != row["turnId"])
+                                or answered_question(label, card, answered_items(turn.get("items", {}))))):
+                        notices.pop(label)
+                row.update(hasQuestion=any(c["kind"] == "question" for c in notices.values()),
+                           hasAsync=any(c["kind"] == "async" for c in notices.values()))
             self.saved_hosts = {h["id"]: h for h in saved["hosts"]}
         except (OSError, ValueError, KeyError, TypeError):
             self.saved_hosts = {}
@@ -606,34 +643,51 @@ class Dashboard:
             for value in turns:
                 turn_id = value["id"]
                 present = view["turns"].get(turn_id, {})
-                items = dict(present.get("items", {}))
+                previous = present.get("items", {})
+                items = {}
+                # 快照提供已回读项的顺序，保留还未出现在快照里的实时尾部。
                 for raw in value.get("items") or []:
                     item_id = raw["id"]
+                    prior = previous.get(item_id, {})
+                    items[item_id] = prior
                     if self.item_revision.get((host, thread_id, turn_id, item_id), 0) <= revision:
-                        prior = items.get(item_id, {})
                         items[item_id] = {**prior, **self.view_item(host, raw, previous=prior)}
-                    if value.get("status") == "inProgress" and raw.get("type") == "agentMessage":
-                        if (raw.get("questions") or raw.get("delivery") == "async") and "async:" + item_id not in view["notices"]:
-                            self.async_notice(host, thread_id, turn_id, raw, bool(raw.get("questions")))
+                for item_id, item in previous.items():
+                    items.setdefault(item_id, item)
                 current = {k: v for k, v in value.items() if k != "items"}
                 merged[turn_id] = {**present, **current, "items": items}
             remaining = {i: t for i, t in view["turns"].items() if i not in merged}
             view["turns"] = {**merged, **remaining} if older or not view["loaded"] else {**view["turns"], **merged}
             view["older"] = cursor if older or not view["loaded"] else view["older"]
             view["loaded"] = True
+            if older:
+                return
+            active = next((t for t in reversed(turns) if t.get("status") == "inProgress"), None)
+            active_id = active["id"] if active else None
             live = self.status_revision.get(key, 0)
-            if not older and live <= revision:
-                active = next((t for t in reversed(turns) if t.get("status") == "inProgress"), None)
+            if live <= revision:
                 latest = turns[-1] if turns else {}
                 row = self.rows.get(key, {})
                 stamp = latest.get("completedAt") or latest.get("startedAt") or 0
+                if active or latest.get("status") in TERMINAL:
+                    for label, card in list(view["notices"].items()):
+                        if card.get("turnId") != active_id and answered_question(label, card):
+                            self.notice(host, thread_id, label, None)
                 if active:
                     self.reconcile_guardian_history(host, thread_id, active)
                 if not active and latest.get("status") in TERMINAL:
                     self.clear_pending_notices(host, thread_id, latest["id"])
                     self.row(host, thread_id, lastTurnStatus=latest["status"])
-                self.row(host, thread_id, turnId=(active or {}).get("id"),
+                self.row(host, thread_id, turnId=active_id,
                          startedAt=(active or {}).get("startedAt"), activityAt=max(row.get("activityAt") or 0, stamp))
+            if active and self.accepts_pending_notice(host, thread_id, active_id):
+                answered = answered_items(merged[active_id]["items"])
+                for label, card in list(view["notices"].items()):
+                    if card.get("turnId") == active_id and answered_question(label, card, answered):
+                        self.notice(host, thread_id, label, None)
+                for raw in active.get("items") or []:
+                    if raw.get("type") == "agentMessage":
+                        self.async_notice(host, thread_id, active_id, raw, answered, history=True)
 
     def queue(self, host, thread_id, items, available=True):
         '''
@@ -675,13 +729,14 @@ class Dashboard:
 
     def clear_pending_notices(self, host, thread_id, turn_id=None):
         '''
-        清掉已结束回合的审批和输入请求，保留其他正在运行的回合。
+        清掉已结束回合的审批和提问，保留其他正在运行的回合。
         '''
         cards = self.views.get((host, thread_id), {}).get("notices", {})
         row = self.rows.get((host, thread_id), {})
         for key, card in list(cards.items()):
             target = card.get("turnId") or row.get("turnId")
-            if key.startswith(("request:", "guardian:")) and (not turn_id or target in {None, turn_id}):
+            if (not turn_id or target in {None, turn_id}) and (
+                    key.startswith(("request:", "guardian:")) or answered_question(key, card)):
                 self.notice(host, thread_id, key, None)
         if row.get("waiting") or row.get("guardian"):
             self.update_notice_flags(host, thread_id)
@@ -913,7 +968,9 @@ class Dashboard:
                     return
                 approval = method in APPROVALS
                 self.notice(host, thread_id, "request:" + str(message["id"]), {
-                    "kind": "approval" if approval else "question", "turnId": p.get("turnId"),
+                    "kind": "approval" if approval else "question",
+                    "turnId": p.get("turnId") or self.rows.get(event_key, {}).get("turnId"),
+                    "itemId": p.get("itemId"),
                     "blocking": approval or p.get("isBlocking", True),
                     "text": question_summary(p.get("questions")) or text(p.get("message") or p.get("reason"), 2400),
                     "command": text(p.get("command") or p.get("grantRoot"), 2400),
@@ -991,9 +1048,14 @@ class Dashboard:
             return
         items = turn["items"]
         fresh_item = item_id not in items and method in {"item/started", "item/completed"}
+        new_input = fresh_item and raw.get("type") == "userMessage"
         executable = (method == "item/started" and raw.get("type") in EXECUTION_ITEMS
                       and raw.get("status") not in TERMINAL | {"declined", "denied"})
-        if fresh_item and (raw.get("type") == "userMessage" or executable) and self.accepts_pending_notice(host, thread_id, turn_id):
+        if (new_input or fresh_item and executable) and self.accepts_pending_notice(host, thread_id, turn_id):
+            if new_input:
+                for key, card in list(view["notices"].items()):
+                    if card.get("turnId") == turn_id and answered_question(key, card):
+                        self.notice(host, thread_id, key, None)
             for key, card in self.guardian_cards(host, thread_id, turn_id):
                 if not executable or item_id != card.get("targetItemId"):
                     self.dismiss_guardian(host, thread_id, key, card)
@@ -1029,20 +1091,29 @@ class Dashboard:
                 self.row(host, thread_id, changes=change_counts(by_path.values()))
             if method == "item/completed" and item["type"] == "agentMessage":
                 self.row(host, thread_id, last=text(item.get("text"), 220))
-                if raw.get("questions") or raw.get("delivery") == "async":
-                    structured = bool(raw.get("questions"))
-                    self.async_notice(host, thread_id, turn_id, raw, structured)
+                if self.accepts_pending_notice(host, thread_id, turn_id):
+                    self.async_notice(host, thread_id, turn_id, {**item, **raw}, answered_items(items))
         self.item_revision[(host, thread_id, turn_id, item_id)] = seq
 
-    def async_notice(self, host, thread_id, turn_id, raw, structured):
+    def async_notice(self, host, thread_id, turn_id, raw, answered, *, history=False):
         '''
-        展示持久的异步消息，有结构化问题时才明确标记为提问。
+        输入一条已收到的 agentMessage，展示未回答提问或普通异步消息。
         '''
-        self.notice(host, thread_id, "async:" + raw["id"], {
-            "kind": "question" if structured else "async", "blocking": False, "turnId": turn_id,
-            "title": "Codex 提问" if structured else "Codex 异步消息",
-            "text": question_summary(raw.get("questions")) or text(raw.get("text"), 2400),
-        })
+        question = is_text_question(raw)
+        if not question and raw.get("delivery") != "async":
+            return
+        key = "async:" + raw["id"]
+        previous = self.views[(host, thread_id)]["notices"].get(key)
+        kind = "question" if question else "async"
+        if question and raw["id"] in answered:
+            if previous:
+                self.notice(host, thread_id, key, None)
+        elif not (history and previous and (previous["kind"] == kind or not question)):
+            card = {"kind": kind, "blocking": False, "turnId": turn_id,
+                    "title": "Codex 提问" if question else "Codex 异步消息",
+                    "text": question_summary(raw.get("questions")) or text(raw.get("text"), 2400)}
+            if card != previous:
+                self.notice(host, thread_id, key, card)
 
 
 class Host:

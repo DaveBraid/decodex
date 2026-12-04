@@ -393,7 +393,10 @@ a:hover { color: color-mix(in srgb, var(--link) 78%, var(--foreground)); }
   overflow-anchor: none; overflow-x: hidden;
 }
 .conversation:focus-visible { outline-offset: -2px; }
-.timeline, .review, .queue-group { width: min(100%, 760px); margin-inline: auto; min-width: 0; }
+/* 当前回合栏在滚动区外占位，两者预留同宽的滚动条槽来对齐内容。 */
+.view-body:has(+ #currentTurn:not([hidden])) > .conversation { padding-bottom: 11px; scrollbar-gutter: stable; }
+#currentTurn { flex: none; padding: 0 var(--chat-gutter) 17px; overflow: hidden; scrollbar-width: thin; scrollbar-gutter: stable; }
+.timeline, .review, .queue-group, #currentTurn > .turn-meta { width: min(100%, 760px); margin-inline: auto; min-width: 0; }
 .timeline { display: grid; gap: 21px; }
 .turn { display: grid; gap: 11px; min-width: 0; }
 .turn-meta {

@@ -302,6 +302,120 @@ class SidecarTests(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "delta" for e in events))
         self.assertTrue(self.board.since("previous-server", revision, 0)["reset"])
 
+    def test_same_turn_questions_follow_user_messages_in_live_events(self):
+        '''
+        验证两次提问的卡片和列表状态，以新用户消息为界广播清理事件。
+        '''
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        initial = {"id": "initial", "type": "userMessage", "content": []}
+        self.event("item/started", {"item": initial})
+        questions = (
+            {"id": "first", "type": "agentMessage", "questions": [{"question": "Choose A?"}]},
+            {"id": "second", "type": "agentMessage", "phase": "commentary", "text": "Choose B?"},
+        )
+        for question, reply_event in zip(questions, ("item/started", "item/completed")):
+            key = "async:" + question["id"]
+            self.event("item/completed", {"item": question})
+            self.event("item/completed", {"item": initial})  # 旧输入的重放不是回复。
+            self.event("item/started", {"item": {"id": key, "type": "commandExecution"}})
+            detail = self.board.detail("local", "thread")
+            self.assertEqual(detail["view"]["notices"][key]["title"], "Codex 提问")
+            self.assertTrue(detail["thread"]["hasQuestion"])
+            self.assertTrue(self.board.snapshot()["threads"][0]["hasQuestion"])
+            revision = self.board.cursor
+            self.event(reply_event, {"item": {**initial, "id": key + "-reply"}})
+            detail = self.board.detail("local", "thread")
+            self.assertFalse(detail["view"]["notices"])
+            self.assertFalse(detail["thread"]["hasQuestion"])
+            self.assertEqual(detail["thread"]["status"]["type"], "active")
+            self.assertEqual(detail["thread"]["turnId"], "turn")
+            events = self.board.since(self.board.stream, revision, 0)["events"]
+            self.assertTrue(any(e["kind"] == "notice" and e["key"] == key and e["notice"] is None for e in events))
+            self.assertTrue(any(e["kind"] == "thread" and not e["thread"]["hasQuestion"] for e in events))
+            self.event("item/completed", {"item": question})  # 迟到的完成通知不得恢复旧卡。
+            self.assertFalse(self.board.detail("local", "thread")["view"]["notices"])
+
+    def test_active_history_shows_only_questions_after_the_last_user_message(self):
+        '''
+        模拟刷新和断线回补，保留最新未回答提问，并防止在途快照覆盖实时回复。
+        '''
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        initial = {"id": "initial", "type": "userMessage", "content": []}
+        first = {"id": "first", "type": "agentMessage", "delivery": "async", "text": "Choose A?"}
+        second = {"id": "second", "type": "agentMessage", "text": "[ASK_USER] Choose B?"}
+        reply = {**initial, "id": "reply"}
+        items = [initial, first]
+        self.board.replace_history("local", "thread", [{"id": "turn", "status": "inProgress", "items": items}],
+                                   None, self.board.cursor, False)
+        detail = self.board.detail("local", "thread")
+        self.assertTrue(detail["thread"]["hasQuestion"])
+        stale_card = detail["view"]["notices"]["async:first"]
+        items.extend([reply, second])
+        self.board.replace_history("local", "thread", [{"id": "turn", "status": "inProgress", "items": items}],
+                                   None, self.board.cursor, False)
+        detail = self.board.detail("local", "thread")
+        self.assertEqual(set(detail["view"]["notices"]), {"async:second"})
+        revision = self.board.cursor
+        self.event("item/completed", {"item": {**reply, "id": "second-reply"}})
+        self.board.replace_history("local", "thread", [{"id": "turn", "status": "inProgress", "items": items}],
+                                   None, revision, False)
+        detail = self.board.detail("local", "thread")
+        self.assertFalse(detail["view"]["notices"])
+        self.assertFalse(detail["thread"]["hasQuestion"])
+        # 模拟旧版本写盘时保留了已回答的卡片和列表标记。
+        with self.board.cond:
+            self.board.notice("local", "thread", "async:first", stale_card)
+        self.board.persist()
+        self.board.restore()
+        detail = self.board.detail("local", "thread")
+        self.assertFalse(detail["view"]["notices"])
+        self.assertFalse(detail["thread"]["hasQuestion"])
+        self.assertEqual(detail["thread"]["status"]["type"], "active")
+
+    def test_question_cleanup_preserves_blocking_requests(self):
+        '''
+        同回合输入只清理非阻塞提问。阻塞请求随 resolved 或回合结束清理。
+        '''
+        self.event("turn/started", {"turn": {"id": "turn", "status": "inProgress"}})
+        question = {"id": "question", "type": "agentMessage", "text": "Continue?", "phase": "commentary"}
+        self.event("item/started", {"item": {**question, "text": ""}})
+        self.event("item/tool/requestUserInput", {"questions": [{"question": "Blocking?"}]}, 1)
+        self.event("item/tool/requestUserInput", {"questions": [{"question": "Nonblocking?"}], "isBlocking": False}, 2)
+        self.event("item/completed", {"item": {"id": "reply", "type": "userMessage", "content": []}})
+        self.event("item/completed", {"item": question})
+        detail = self.board.detail("local", "thread")
+        self.assertEqual(set(detail["view"]["notices"]), {"request:1"})
+        self.assertTrue(detail["thread"]["waiting"])
+        self.event("serverRequest/resolved", {"requestId": 1})
+        self.assertFalse(self.board.detail("local", "thread")["thread"]["hasQuestion"])
+        self.event("item/tool/requestUserInput", {"questions": [{"question": "Another?"}]}, 3)
+        question = {**question, "id": "final-question"}
+        self.event("item/completed", {"item": question})
+        self.event("turn/completed", {"turn": {"id": "turn", "status": "completed"}})
+        self.event("item/completed", {"item": question})
+        self.assertFalse(self.board.detail("local", "thread")["view"]["notices"])
+
+    def test_new_turn_clears_previous_questions_in_events_and_history(self):
+        '''
+        新回合开始或重连发现回合已切换时，旧卡片不再展示。
+        '''
+        for source in ("events", "history"):
+            turn_id = source + "-original"
+            next_turn = {"id": source + "-next", "status": "inProgress", "items": []}
+            self.event("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}})
+            question = {"id": source + "-question", "type": "agentMessage", "questions": [{"question": "Continue?"}]}
+            self.event("item/completed", {"turnId": turn_id, "item": question})
+            self.assertTrue(self.board.detail("local", "thread")["thread"]["hasQuestion"])
+            if source == "events":
+                self.event("turn/started", {"turn": next_turn})
+            else:
+                self.board.replace_history("local", "thread", [next_turn], None, self.board.cursor, False)
+            self.event("item/completed", {"turnId": turn_id, "item": question})
+            detail = self.board.detail("local", "thread")
+            self.assertFalse(detail["thread"]["hasQuestion"])
+            self.assertFalse(detail["view"]["notices"])
+            self.assertEqual(detail["thread"]["turnId"], next_turn["id"])
+
     def test_removed_codex_host_drops_cached_threads(self):
         '''
         下次发现移除已取消登记的主机、旧快照和连接。
@@ -1860,6 +1974,41 @@ assert.equal(offsets.get(desired.nodes[1]), 5);
 assert.equal(offsets.get(desired.nodes[2]), 0);
 const changed = streamOffsets(desired, "**Stable text\\n");
 assert.equal(desired.nodes.some(node => changed.has(node)), false);
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")
+    def test_current_turn_bar_lives_outside_the_scroller(self):
+        '''
+        活跃回合使用独立固定栏，文本增量不重复写时间，回合结束恢复历史分割线。
+        '''
+        html = (PANEL / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(html, r'id="content"[^>]*></div>\s*<button id="jump"[\s\S]*?</button>\s*</div>\s*<div id="currentTurn" hidden>')
+        app = (PANEL / "app.js").read_text(encoding="utf-8")
+        self.run_view("""
+const bar = {hidden: true};
+let stampWrites = 0, stampText = "";
+const stamp = {get textContent() { return stampText; }, set textContent(value) { stampWrites++; stampText = value; }};
+const $ = id => ({currentTurn: bar, currentTurnTime: stamp})[id];
+const escape = String, formatClock = value => value === 1 ? "13:37" : "";
+const MESSAGE_TYPES = new Set(["agentMessage"]);
+const liveItems = new WeakSet();
+const renderMessage = item => item.text;
+""" + app[app.index("function isLiveItem("):app.index("function renderStream(")] + """
+const message = {type: "agentMessage", text: "连续输出"};
+const active = {status: "inProgress", startedAt: 1, items: [message]};
+assert.equal(renderCurrentTurn(active), true);
+assert.equal(bar.hidden, false);
+assert.equal(stampText, "13:37");
+assert.equal(turnHTML(active), "连续输出");
+message.text += "更多";
+assert.equal(renderCurrentTurn(active), false);
+assert.equal(stampWrites, 1);
+assert.equal(turnHTML(active), "连续输出更多");
+assert.equal(renderCurrentTurn(), true);
+assert.equal(bar.hidden, true);
+assert.match(turnHTML({...active, status: "completed", durationMs: 4000}), /turn-meta.*已完成.*13:37 · 4 s/);
+assert.equal(renderCurrentTurn({status: "inProgress"}), true);
+assert.equal(stampText, "");
 """)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行前端渲染测试")

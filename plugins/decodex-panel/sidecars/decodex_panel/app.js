@@ -732,6 +732,13 @@ function isLiveItem(turn, item) {
   return turn.status === "inProgress" && liveItems.has(item);
 }
 
+function turnTime(turn) {
+  /*
+   * 接收回合数据，按可用字段拼接开始时间和用时，返回显示文本。
+   */
+  return [formatClock(turn.startedAt), duration(turn.durationMs)].filter(Boolean).join(" · ");
+}
+
 function turnHTML(turn) {
   const output = [];
   let activity = [];
@@ -745,15 +752,33 @@ function turnHTML(turn) {
     }
   }
   if (activity.length) output.push(activityGroup(activity, turn));
-  const label = { inProgress: "当前回合", completed: "已完成", failed: "失败", interrupted: "已停止" }[turn.status] || "回合";
-  const time = [formatClock(turn.startedAt), duration(turn.durationMs)].filter(Boolean).join(" · ");
-  output.push(`<div class="turn-meta"><span>${label}</span><span class="numeric">${escape(time)}</span></div>`);
+  if (turn.status !== "inProgress") {
+    const label = { completed: "已完成", failed: "失败", interrupted: "已停止" }[turn.status] || "回合";
+    output.push(`<div class="turn-meta"><span>${label}</span><span class="numeric">${escape(turnTime(turn))}</span></div>`);
+  }
   return output.join("");
+}
+
+function renderCurrentTurn(turn) {
+  /*
+   * 接收活跃回合或空值，只更新固定栏的可见性和时间，返回是否需要重算滚动高度。
+   */
+  const bar = $("currentTurn");
+  const hidden = !turn;
+  const changed = bar.hidden !== hidden;
+  if (changed) bar.hidden = hidden;
+  if (turn) {
+    const stamp = $("currentTurnTime");
+    const time = turnTime(turn);
+    if (stamp.textContent !== time) stamp.textContent = time;
+  }
+  return changed;
 }
 
 function renderStream(content) {
   const turns = turnValues();
-  if (!turns.length) return updateMarkup(content, state.loading ? loadingMarkup("正在读取历史…") : '<p class="empty">暂无会话记录。</p>');
+  const barChanged = renderCurrentTurn(turns.findLast((turn) => turn.status === "inProgress"));
+  if (!turns.length) return updateMarkup(content, state.loading ? loadingMarkup("正在读取历史…") : '<p class="empty">暂无会话记录。</p>') || barChanged;
   let timeline = content.firstElementChild;
   let changed = timeline?.dataset.threadKey !== state.selected;
   if (changed) {
@@ -785,7 +810,7 @@ function renderStream(content) {
     node.remove();
     changed = true;
   }
-  return changed;
+  return changed || barChanged;
 }
 
 function loadingMarkup(label) {
@@ -886,6 +911,7 @@ function renderThread() {
   const tabChanged = displayedTab !== state.tab;
   const diffChanged = state.tab === "diff" && displayedDiff !== state.diffTurn;
   if (threadChanged || tabChanged) {
+    if (state.tab !== "stream") renderCurrentTurn();
     streamScroll.stop(true);
     for (const exit of queueExits.values()) exit.finish();
     content.replaceChildren();
