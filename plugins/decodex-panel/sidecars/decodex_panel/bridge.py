@@ -40,6 +40,104 @@ class RpcError(PanelError):
         self.code = error.get("code")
 
 
+QUOTA_ACCOUNT_TYPES = {"chatgpt", "apiKey", "amazonBedrock", "agentIdentity", "personalAccessToken"}
+QUOTA_PLANS = {
+    "free", "go", "plus", "pro", "prolite", "team", "business", "business_prolite", "self_serve_business_usage_based",
+    "enterprise", "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based",
+    "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown",
+}
+QUOTA_LIMIT_STATES = {
+    "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached",
+}
+
+
+def quota_bucket(raw, fallback="codex"):
+    '''
+    从 RPC 桶或单桶通知中提取展示字段。输入额度对象和旧协议的桶名，返回净化后的字段。
+    保留显式空值，供通知合并时区分空窗口与未发送的窗口。
+    '''
+    if not isinstance(raw, dict):
+        return {}
+    limit_id = raw.get("limitId") or fallback
+    if not isinstance(limit_id, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}", limit_id):
+        return {}
+    if re.search(r"(?:token|cookie|secret|acct[_-]|org[_-]|sk[_-]|[a-f0-9]{16})", limit_id, re.I):
+        return {}
+    bucket = {"limitId": limit_id}
+    label = raw.get("limitName")
+    if "limitName" in raw:
+        # 仅接收简短可读标签，过滤疑似凭证、ID 和联系方式。
+        safe_label = isinstance(label, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _().-]{0,47}", label)
+        bucket["limitName"] = label if safe_label and not re.search(
+            r"(?:token|cookie|secret|acct[_-]|org[_-]|sk[_-]|[a-f0-9]{16}|[a-z0-9]{24})", label, re.I
+        ) else None
+    for key in ("primary", "secondary"):
+        if key not in raw:
+            continue
+        window = raw[key]
+        if not isinstance(window, dict):
+            bucket[key] = None
+            continue
+        clean = {}
+        used = window.get("usedPercent")
+        if type(used) in (int, float) and 0 <= used < float("inf"):
+            clean.update(usedPercent=used, remainingPercent=max(0, 100 - used))  # 超出额度时停在 0%。
+        for field, maximum in (("windowDurationMins", 52_596_000), ("resetsAt", 253_402_300_799)):
+            value = window.get(field)
+            if type(value) is int and 0 < value <= maximum:
+                clean[field] = value
+        bucket[key] = clean or None
+    for key, options in (("planType", QUOTA_PLANS), ("rateLimitReachedType", QUOTA_LIMIT_STATES)):
+        if key in raw:
+            value = raw[key]
+            bucket[key] = value if isinstance(value, str) and value in options else None
+    if "credits" in raw:
+        credits = raw["credits"]
+        clean = {}
+        if isinstance(credits, dict):
+            clean.update({key: credits[key] for key in ("hasCredits", "unlimited") if type(credits.get(key)) is bool})
+            balance = credits.get("balance")
+            if balance is None or (type(balance) in (str, int, float) and re.fullmatch(r"\d{1,18}(?:\.\d{1,8})?", str(balance))):
+                clean["balance"] = balance
+        bucket["credits"] = clean or None
+    return bucket
+
+
+def read_quota(wire):
+    '''
+    在已有 RPC 连接上查询登录类型和额度，返回可对外发布的结果。
+    '''
+    account_result = wire.call("account/read", {"refreshToken": False}, timeout=8)
+    account = account_result.get("account")
+    if account is None:
+        status = "noSubscription" if account_result.get("requiresOpenaiAuth") is False else "signedOut"
+        return {"status": status}
+    login = account.get("type") if isinstance(account, dict) else None
+    info = {"loginType": login if isinstance(login, str) and login in QUOTA_ACCOUNT_TYPES else "unknown"}
+    if login in ("apiKey", "amazonBedrock"):
+        return {**info, "status": "noSubscription"}
+    plan = account.get("planType") if isinstance(account, dict) else None
+    if isinstance(plan, str) and plan in QUOTA_PLANS:
+        info["planType"] = plan
+    raw = wire.call("account/rateLimits/read", timeout=8, omit_params=True)
+    buckets = {}
+    bucket = quota_bucket(raw.get("rateLimits"))
+    if bucket:
+        buckets[bucket["limitId"]] = bucket
+    multiple = raw.get("rateLimitsByLimitId")
+    if isinstance(multiple, dict):
+        for key, value in multiple.items():
+            bucket = quota_bucket(value, key)
+            if bucket:
+                buckets[bucket["limitId"]] = {**buckets.get(bucket["limitId"], {}), **bucket}
+    resets = raw.get("rateLimitResetCredits")
+    count = resets.get("availableCount") if isinstance(resets, dict) else None
+    if type(count) is int and 0 <= count <= 1_000_000:
+        info["rateLimitResetCredits"] = {"availableCount": count}
+    return {**info, "status": "ok", "buckets": buckets}
+
+
 def ssh_host_id(value):
     '''
     从 Codex 已登记的 SSH 项目标识中取出目标；其他远端类型没有 SSH 目标。
@@ -140,7 +238,7 @@ class Rpc:
         self.reader = threading.Thread(target=self.read, name="decodex-rpc", daemon=True)
         self.reader.start()
 
-    def call(self, method, params=None, *, timeout=12):
+    def call(self, method, params=None, *, timeout=12, omit_params=False):
         '''
         发送一条 RPC 并等待其响应。通知由接收线程独立分发。
         '''
@@ -151,7 +249,10 @@ class Rpc:
             number = next(self.ids)
             self.pending[number] = result
         try:
-            self.client.send_json({"jsonrpc": "2.0", "id": number, "method": method, "params": params or {}})
+            message = {"jsonrpc": "2.0", "id": number, "method": method}
+            if not omit_params:
+                message["params"] = params or {}
+            self.client.send_json(message)
         except (OSError, RuntimeError) as error:
             with self.lock:
                 self.pending.pop(number, None)

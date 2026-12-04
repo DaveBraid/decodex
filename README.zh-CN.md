@@ -102,6 +102,8 @@ cp -r skills/decodex ~/.gemini/config/skills/decodex
   两者均可拖动进度。普通文件交给系统浏览器下载。读取范围为会话工作目录或该会话明确引用的文件，
   凭据路径始终屏蔽。SSH 文件缓存在 `~/.decodex/cache/media`，离线仍可读取已缓存副本。
   所有主机共用 500 MiB 缓存，单图上限 20 MiB，视频或普通文件上限 200 MiB。
+- **账号剩余额度。** 从摘要条或窄栏入口打开详卡，按账号和主机查看剩余额度及重置时间。
+  额度变化实时推送。
 - **v2.1.0 界面动效。** 控件和视图切换支持减少动态效果设置。运行中标题带扫光，
   流式新增文字渐显。悬停标题时，鼠标旁显示完整线程 ID。以秒为单位的耗时四舍五入到整数。
 
@@ -146,10 +148,10 @@ decodex inspect --host my-gpu-box --thread <thread-id> --limit 10
 
 ### Fast 模式
 
-默认不开 Fast，以节省额度。仅在用户明确要求或任务特别紧急时开启。
+`decodex start` 默认以标准档创建线程，即使目标 daemon 默认开启 Fast。仅在用户明确要求或任务特别紧急时开启 Fast。`steer` 省略档位参数时沿用已有线程的档位。
 
 - 在 `start` 或 `steer` 上加 `--fast`，将线程默认档位设为 Fast。发送提示词时可用 `--service-tier default` 切回标准速度。
-- 在 `start` 或线程空闲时的 `steer` 上加 `--fast-once`，通过 `serviceTierForTurn` 给新回合临时提速。Fast 线程可用 `--turn-service-tier default` 单回合使用标准速度。如果 `steer` 发现已有活动回合，会在发送提示词前报错。
+- 在 `start` 或线程空闲时的 `steer` 上加 `--fast-once`，通过 `serviceTierForTurn` 给新回合临时提速。`start` 只加 `--fast-once` 时，首轮使用 Fast，后续回合使用标准档。Fast 线程可用 `--turn-service-tier default` 单回合使用标准速度。如果 `steer` 发现已有活动回合，会在发送提示词前报错。
 - 用 `decodex fast` 可以在回合运行中更新线程默认档位。命令不发送提示词，运行中的回合沿用原有设置继续执行。
 
 ```bash
@@ -157,7 +159,7 @@ decodex fast --host local --thread <thread-id> --on
 decodex fast --host local --thread <thread-id> --off
 ```
 
-`--service-tier`、`--turn-service-tier` 和 `fast --tier` 接受 `default`、`fast` 或 `priority`。DeCodex 用 `priority` 请求 Fast，用 `default` 请求标准速度。省略档位参数时沿用 daemon 的默认设置。`start`、`steer` 和 `status` 返回线程的 `serviceTier`。CLI 指定过单回合档位时，对应回合的输出也包含 `turnServiceTier`。缓存 `meta.json` 用 `turnServiceTierTurnId` 标明最近一次单回合覆盖对应的回合。原生设置 RPC 已在 Codex 0.171 验证。
+`--service-tier`、`--turn-service-tier` 和 `fast --tier` 接受 `default`、`fast` 或 `priority`。DeCodex 用 `priority` 请求 Fast，用 `default` 请求标准速度。`start`、`steer` 和 `status` 返回线程的 `serviceTier`。CLI 指定过单回合档位时，对应回合的输出也包含 `turnServiceTier`。缓存 `meta.json` 用 `turnServiceTierTurnId` 标明最近一次单回合覆盖对应的回合。原生设置 RPC 已在 Codex 0.171 验证。
 
 ## 环境变量配置
 

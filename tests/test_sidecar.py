@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 PANEL = Path(__file__).resolve().parents[1] / "plugins" / "decodex-panel" / "sidecars" / "decodex_panel"
 sys.path.insert(0, str(PANEL))
-from bridge import CORE, PanelError, discover_hosts
+from bridge import CORE, PanelError, RpcError, discover_hosts, read_quota
 from dashboard import Dashboard, is_guardian_thread
 from main import Handler, SSE_MAX_SECONDS, SSE_SLOTS
 from media import MediaError, MediaStore, referenced_paths
@@ -53,6 +53,207 @@ class SidecarTests(unittest.TestCase):
         if request_id is not None:
             message["id"] = request_id
         self.board.receive("local", message)
+
+    def quota_worker(self, call, host="local"):
+        '''
+        装入只消费测试响应的现有连接，并标记为在线。
+        '''
+        worker = self.board.workers[host]
+        worker.rpc = SimpleNamespace(closed=Event(), close=Mock(), call=Mock(side_effect=call))
+        self.board.update_host(host, state="online")
+        return worker
+
+    def wait_quota(self, status):
+        '''
+        等待后台额度任务发布指定结果。
+        '''
+        with self.board.cond:
+            ready = self.board.cond.wait_for(
+                lambda: self.board.quota["status"] == status and not self.board.quota.get("refreshing") and not self.board.quota_job, 2
+            )
+        self.assertTrue(ready, self.board.quota)
+
+    def test_quota_allowlist_multiple_windows_and_buckets(self):
+        '''
+        保留有效额度维度。账户身份、服务端附加字段和重置券明细均不能进入面板。
+        '''
+        private = "private@example.invalid"
+        first = {"usedPercent": 8, "windowDurationMins": 300, "resetsAt": 1_796_888_291, "token": private}
+        week = {"usedPercent": 16, "windowDurationMins": 10080}
+        wire = SimpleNamespace(call=Mock(side_effect=[
+            {"account": {"type": "chatgpt", "planType": "prolite", "email": private, "accountId": private}},
+            {"rateLimits": {"primary": first, "secondary": week, "cookie": private},
+             "rateLimitsByLimitId": {"codex_other": {"limitName": private, "primary": week,
+                                                  "credits": {"hasCredits": True, "unlimited": False,
+                                                              "balance": "3.5", "token": private}},
+                                     private: {"primary": week}},
+             "rateLimitResetCredits": {"availableCount": 2, "credits": [{"id": private}]}},
+        ]))
+        result = read_quota(wire)
+        self.assertEqual(result["buckets"]["codex"]["primary"],
+                         {"usedPercent": 8, "remainingPercent": 92, "windowDurationMins": 300, "resetsAt": 1_796_888_291})
+        self.assertEqual(result["buckets"]["codex"]["secondary"]["remainingPercent"], 84)
+        self.assertEqual(set(result["buckets"]), {"codex", "codex_other"})
+        self.assertEqual(result["planType"], "prolite")
+        self.assertEqual(result["rateLimitResetCredits"], {"availableCount": 2})
+        self.assertIsNone(result["buckets"]["codex_other"]["limitName"])
+        self.assertEqual(result["buckets"]["codex_other"]["credits"],
+                         {"hasCredits": True, "unlimited": False, "balance": "3.5"})
+        for forbidden in (private, "token", "accountId", "email", "cookie"):
+            self.assertNotIn(forbidden, json.dumps(result))
+        self.assertEqual(wire.call.call_args_list[0].args, ("account/read", {"refreshToken": False}))
+        self.assertTrue(wire.call.call_args.kwargs["omit_params"])
+
+    def test_quota_ttl_concurrent_requests_and_push_during_fetch(self):
+        '''
+        共享同一后台查询。迟到的全量响应不能覆盖查询期间的新推送。
+        '''
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def call(method, *args, **kwargs):
+            '''
+            返回模拟账户及延迟额度响应，供测试插入并发请求和实时通知。
+            '''
+            if method == "account/read":
+                return {"account": {"type": "chatgpt"}}
+            started.set()
+            release.wait(2)
+            return {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 8, "windowDurationMins": 300},
+                                   "secondary": {"usedPercent": 16, "windowDurationMins": 10080}}}
+
+        worker = self.quota_worker(call)
+        self.board.refresh_quota()
+        self.assertTrue(started.wait(1))
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda _: self.board.refresh_quota(force=True), range(12)))
+        self.board.receive("local", {"method": "account/rateLimits/updated", "params": {
+            "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 25}}}})
+        self.board.receive("local", {"method": "account/rateLimits/updated", "params": {
+            "rateLimits": {"limitId": "codex_other", "primary": {"usedPercent": 43}}}})
+        release.set()
+        self.wait_quota("ok")
+        self.assertEqual(worker.rpc.call.call_count, 2)
+        buckets = self.board.snapshot()["quota"]["buckets"]
+        self.assertEqual(buckets["codex"]["primary"]["remainingPercent"], 75)
+        self.assertEqual(buckets["codex"]["primary"]["windowDurationMins"], 300)
+        self.assertEqual(buckets["codex"]["secondary"]["remainingPercent"], 84)
+        self.assertEqual(buckets["codex_other"]["primary"]["remainingPercent"], 57)
+        self.assertTrue(any(e["kind"] == "quota" for e in self.board.since(self.board.stream, 0, 0)["events"]))
+        self.assertNotIn("quota", self.board.snapshot(include_quota=False))
+        self.board.refresh_quota()
+        self.assertEqual(worker.rpc.call.call_count, 2)
+        with self.board.cond:
+            self.board.quota_due = 0
+            self.board.refresh_quota()
+        self.wait_quota("ok")
+        self.assertEqual(worker.rpc.call.call_count, 4)
+
+    def test_quota_account_change_invalidates_inflight_snapshot(self):
+        '''
+        账号通知清掉旧额度，旧查询结束后自动读取新账号。
+        '''
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+        results = iter([{"account": {"type": "chatgpt"}}, {"account": None, "requiresOpenaiAuth": True}])
+
+        def call(method, *args, **kwargs):
+            '''
+            延迟旧账号的额度查询，下一次登录检查返回已退出。
+            '''
+            if method == "account/read":
+                return next(results)
+            started.set()
+            release.wait(2)
+            return {"rateLimits": {"primary": {"usedPercent": 12}}}
+
+        worker = self.quota_worker(call)
+        self.board.receive("local", {"method": "account/rateLimits/updated", "params": {
+            "rateLimits": {"primary": {"usedPercent": 11}}}})
+        self.board.refresh_quota()
+        self.assertTrue(started.wait(1))
+        with patch("dashboard.discover_hosts", return_value={"local": False, "remote": False}):
+            self.board.discover()
+        revision = self.board.cursor
+        self.board.receive("remote", {"method": "account/updated", "params": {"email": "private@example.invalid"}})
+        self.assertNotIn("buckets", self.board.quota)
+        release.set()
+        self.wait_quota("signedOut")
+        updates = self.board.since(self.board.stream, revision, 0)["events"]
+        self.assertFalse(any("buckets" in event["quota"] for event in updates))
+        self.assertEqual(worker.rpc.call.call_count, 3)
+
+    def test_quota_degraded_status_preserves_thread_and_cache(self):
+        '''
+        验证未登录、API Key、方法缺失和临时错误不修改线程。
+        断线与暂时错误保留上一份额度，并限制重试频率。
+        '''
+        self.board.row("local", "thread", name="Visible thread")
+        cases = [
+            ({"account": None, "requiresOpenaiAuth": True}, "signedOut"),
+            ({"account": {"type": "apiKey", "token": "discard"}}, "noSubscription"),
+            (RpcError({"code": -32601, "message": "private RPC detail"}), "unsupported"),
+            (TimeoutError("private RPC detail"), "error"),
+        ]
+        for outcome, status in cases:
+            with self.subTest(status=status):
+                worker = self.quota_worker([outcome])
+                with self.board.cond:
+                    self.board.quota_due = 0
+                self.board.receive("local", {"method": "account/rateLimits/updated", "params": {
+                    "rateLimits": {"primary": {"usedPercent": 16}}}})
+                self.board.refresh_quota(force=True)
+                self.wait_quota(status)
+                self.assertNotIn("private RPC detail", json.dumps(self.board.snapshot()))
+                if status == "error":
+                    self.board.refresh_quota(force=True)
+                    self.assertEqual(worker.rpc.call.call_count, 1)
+                    self.board.update_host("local", state="offline")
+                    worker.rpc.closed.set()
+                    self.board.refresh_quota()
+                    self.assertEqual(self.board.quota["status"], "offline")
+                    self.assertEqual(self.board.quota["buckets"]["codex"]["primary"]["remainingPercent"], 84)
+                else:
+                    self.assertNotIn("buckets", self.board.quota)
+                self.assertEqual(self.board.snapshot()["threads"][0]["name"], "Visible thread")
+
+    def test_unified_quota_prefers_local_then_one_connected_remote(self):
+        '''
+        本机优先，断线只选一台远端。非查询来源的推送也更新同一份额度。
+        '''
+        with patch("dashboard.discover_hosts", return_value={"local": False, "remote-a": False, "remote-b": False}):
+            self.board.discover()
+
+        def response(used):
+            '''
+            模拟登录和额度两次 RPC，每台连接返回不同用量以识别查询来源。
+            '''
+            return [{"account": {"type": "chatgpt"}},
+                    {"rateLimits": {"primary": {"windowDurationMins": 10080, "usedPercent": used}}}]
+
+        local = self.quota_worker(response(16))
+        first = self.quota_worker(response(20), "remote-a")
+        second = self.quota_worker(response(23), "remote-b")
+        self.board.refresh_quota()
+        self.wait_quota("ok")
+        self.assertEqual(local.rpc.call.call_count, 2)
+        first.rpc.call.assert_not_called()
+        second.rpc.call.assert_not_called()
+        local.rpc.closed.set()
+        self.board.refresh_quota()
+        self.wait_quota("ok")
+        self.assertEqual(first.rpc.call.call_count + second.rpc.call.call_count, 2)
+        revision = self.board.cursor
+        self.board.receive("remote-b", {"method": "account/rateLimits/updated", "params": {
+            "rateLimits": {"primary": {"usedPercent": 33}},
+        }})
+        snapshot = self.board.snapshot()
+        self.assertNotIn("quotas", snapshot)
+        self.assertEqual(snapshot["quota"]["buckets"]["codex"]["primary"]["remainingPercent"], 67)
+        event, = self.board.since(self.board.stream, revision, 0)["events"]
+        self.assertEqual(event["kind"], "quota")
+        self.assertNotIn("host", event)
+        self.assertEqual(event["quota"], snapshot["quota"])
 
     def test_approvals_and_questions_are_read_only(self):
         '''
@@ -700,6 +901,27 @@ class SidecarSourceTests(unittest.TestCase):
         handler.send_events = Mock()
         return handler
 
+    def test_quota_refresh_requires_origin_and_token_without_host(self):
+        '''
+        统一刷新接口无需主机字段，仍校验同源和令牌。
+        '''
+        path = "/api/quota/refresh"
+        headers = {"Host": "127.0.0.1:4000", "X-Sidecar-Token": "test-sidecar-token"}
+        refresh = Mock()
+        for changes, status in (
+            ({"Origin": "https://evil.example"}, 403),
+            ({"X-Sidecar-Token": "wrong"}, 401),
+            ({}, 200),
+        ):
+            with self.subTest(status=status):
+                handler = self.handler(path, native=False, headers={**headers, **changes})
+                handler.server.board.refresh_quota = refresh
+                handler.read_body = Mock(return_value={"force": False})
+                handler.do_POST()
+                arguments = handler.write_json.call_args.args
+                self.assertEqual(arguments[1] if len(arguments) > 1 else 200, status)
+        refresh.assert_called_once_with(force=False)
+
     def test_host_proxy_routes_share_the_token(self):
         '''
         重放 AGY 2.37 的网关请求，允许不同回环端口承载页面、资源与 SSE。
@@ -1105,6 +1327,34 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), view);
 vm.runInContext(process.argv[2], view);
 """
         subprocess.run(["node", "-e", script, str(PANEL / "webui-view.js"), checks], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行额度界面测试")
+    def test_quota_window_labels_and_multiple_bucket_markup(self):
+        '''
+        运行实际额度渲染函数，覆盖动态窗口命名、边界颜色和多桶详情。
+        '''
+        app = (PANEL / "app.js").read_text(encoding="utf-8")
+        functions = app[app.index("let quotaRequest"):app.index("function renderQuota(")]
+        self.run_view("const escape = value => String(value).replaceAll('<', '&lt;');\n" + functions + r"""
+const five = { windowDurationMins: 300, remainingPercent: 92, resetsAt: 1796888291 };
+const week = { windowDurationMins: 10080, remainingPercent: 84 };
+assert.equal(quotaWindowName(300), "5 小时额度");
+assert.equal(quotaWindowName(10080), "周额度");
+assert.equal(quotaWindowName(300, true), "5h");
+assert.equal(quotaWindowName(4320), "3 天额度");
+assert.equal(quotaWindowName(45), "45 分钟额度");
+assert.deepEqual(quotaWindows({ primary: week, secondary: five }), [five, week]);
+assert.deepEqual(quotaWindows({ primary: week, secondary: null }), [week]);
+assert.equal(quotaLevel(20), "low");
+assert.equal(quotaLevel(0), "empty");
+const html = quotaDetails({ buckets: {
+  codex: { limitId: "codex", primary: week, secondary: five, credits: { balance: "0" } },
+  other: { limitId: "other", limitName: "Other", primary: week, credits: { unlimited: true } },
+}, planType: "plus", rateLimitResetCredits: { availableCount: 2 } }, "offline");
+for (const text of ["离线 · 上次数据", "5 小时额度", "周额度", "Other", "92%", "84%",
+                    "重置", "套餐 Plus", "Credits 0", "Credits 无限", "重置券 2 张"])
+  assert.ok(html.includes(text), text);
+""")
 
     @unittest.skipUnless(shutil.which("node"), "Node.js 用于执行 Markdown 和媒体界面测试")
     def test_media_rendering_uses_thread_paths_and_loads_only_local_video_automatically(self):

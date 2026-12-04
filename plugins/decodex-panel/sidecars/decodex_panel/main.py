@@ -215,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/_sidecar/get-conversation-metadata":
                 self.write_json({})
                 return
-            if path not in {"/api/control", "/api/connect", "/api/reconnect", "/api/projects", "/api/media/prepare"}:
+            if path not in {"/api/control", "/api/connect", "/api/reconnect", "/api/projects", "/api/media/prepare",
+                            "/api/quota/refresh"}:
                 self.write_json({"error": "未找到此端点"}, 404)
                 return
             body = self.read_body()
@@ -230,6 +231,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/projects":
                 self.write_json(self.server.board.change_project(body))
+                return
+            if path == "/api/quota/refresh":
+                self.server.board.refresh_quota(force=body.get("force", True) is True)
+                self.write_json({"ok": True})
                 return
             host = body.get("host")
             if path == "/api/control":

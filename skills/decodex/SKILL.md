@@ -83,6 +83,28 @@ Leave Fast off by default to conserve quota. Use it only on explicit user reques
 
 ---
 
+## 2.6 Thread Lifecycle & Parallel Dispatch
+
+### Fresh Thread by Default (Don't Cling to Old Threads)
+Codex threads are lightweight and naturally organized by topic—do not pile unrelated work onto one aging thread:
+- **Start a fresh thread (`decodex start`) by default** (no need to ask permission for a single fresh thread; mention it briefly on dispatch):
+  1. Starting a new feature, bug, module, or investigation—even inside the same repository;
+  2. Moving past a shipped milestone, release, merge, or completed phase;
+  3. Reaching roughly 6–8 turns or noticing topic drift (seed the new thread with a crisp 3–5 line state summary).
+- **Reuse an existing thread (`decodex steer`) only for tight continuity**: scout-to-execution handoff, immediate follow-up tweaks/rework/patch releases on just-delivered work, or mid-turn guidance, answering questions, and `queue` follow-ups for the same unfinished goal.
+
+### Parallel Multi-Thread Dispatch (Consent Gate + Anti-Interference)
+When a task splits cleanly into **2–3** independent workstreams, run multiple Codex threads in parallel:
+1. **Explicit approval before fan-out**: whenever planning to launch 2 or more parallel Codex threads (unless the user already asked for that parallel split), first summarize each thread's **scope/responsibility, Codex project (host & project/directory), isolation strategy, and planned `model / effort`**, then ask the user to confirm via the question tool (e.g., approve parallel launch / run serially in one thread / adjust the split).
+2. **Isolation rules to prevent cross-thread interference**:
+   - **Best candidates**: cross-host or cross-repo tasks, and multi-angle read-only scouting/audits;
+   - **Same-repo disjoint writes**: explicitly pin each thread's exclusive writable paths and untouched boundaries in its prompt, and **forbid parallel worker threads from running `git add/commit/reset`, overwriting shared install targets, or colliding on shared ports/GPUs**; consolidate integration tests, local installs, and commits once all workers finish;
+   - **Same-repo heavy writes** (independent builds, shared config edits, or heavy isolated tests): isolate workers in separate `git worktree` checkouts/branches, then merge and clean up afterward;
+   - **Never parallelize**: overlapping file edits, sequential dependencies, or contending over a single exclusive resource—run those serially.
+3. **Zero-polling parallel watch & reporting**: once approved, launch the `decodex start` background tasks in parallel and wait silently for wake events. When one thread finishes first, digest and report it normally with a one-line note on which sibling threads are still running (never poll them), then synthesize/finalize once all have returned.
+
+---
+
 ## 3. Zero-Token Event-Driven Monitoring Rules
 
 1. **Never poll or self-schedule check-ins**: once `decodex start`, `decodex watch`, or `decodex steer` is running as a background task, stop calling tools and wait purely for event-driven wakeup. Never poll with `sleep`/`status` and **never proactively schedule periodic check-in timers**—only set a timer when the user explicitly asks to check back at a specific time.
@@ -91,7 +113,7 @@ Leave Fast off by default to conserve quota. Use it only on explicit user reques
    - Real-time course correction or extra constraint → run `decodex steer --no-watch ...` and resume waiting.
    - Next step after current turn finishes → run `decodex queue ...`, confirm it was queued, and resume waiting.
 4. **Keep the orchestration chat near or below 100k context tokens.** Codex keeps the full engineering context on its thread. Monitoring can resume from its host and thread ID. When the outer chat nears or passes roughly 100k tokens, or wakeups span several hours, end your stage report by reminding the user to run `/compact` or open a lightweight chat and run `decodex watch --host <host> --thread <tid>`. Reattaching preserves the Codex thread and its work. At around 100k tokens and above, keep the outer chat's model and reasoning effort steady to avoid invalidating the prompt cache.
-5. **Keep Codex threads fresh and flag recurring overhead.** Don't let a single Codex thread snowball across unrelated phases—when moving to a new milestone or after many turns slow responses down, suggest starting a clean thread seeded with a concise state summary. When repeated turns burn time on the same structural friction (redundant full rebuilds, repeated auth handshakes, slow setup), call it out and suggest a one-time speedup (incremental builds, connection reuse, or batched commands).
+5. **Flag recurring structural overhead.** When repeated turns burn time on the same structural friction (redundant full rebuilds, repeated auth handshakes, slow setup), call it out and suggest a one-time speedup (incremental builds, connection reuse, or batched commands).
 
 ---
 

@@ -55,7 +55,7 @@ syncColorScheme();
 
 const state = {
   stream: "", cursor: 0, transport: "连接中", connected: false, refresh: false,
-  hosts: new Map(), rows: new Map(), projects: [], filter: "", selected: null, inside: false,
+  hosts: new Map(), quota: { status: "loading" }, rows: new Map(), projects: [], filter: "", selected: null, inside: false,
   ...sidebarDefaults(), projectModal: null,
   tab: "stream", view: blank(), viewCursor: 0, loading: null, loadError: "", titleFocus: false,
   drafts: new Map(), fastQueued: new Set(), open: new Set(), follow: true, anchor: null, streamTop: 0, diffTurn: null,
@@ -259,6 +259,7 @@ function paint() {
       renderTimer = null;
       renderOverview();
       renderThread();
+      renderQuota();
       if (threadTooltipAnchor && !threadTooltipHovered()) hideThreadTooltip();
     }, 70);
   }
@@ -281,6 +282,185 @@ async function json(url, body) {
   if (!response.ok) throw new Error(data.error || "服务暂未响应");
   return data;
 }
+
+let quotaRequest = false, quotaRequestFailed = false;
+let quotaAnchor = null;
+const quotaDate = new Intl.DateTimeFormat("zh-CN", {
+  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+const quotaNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+const quotaStatusText = {
+  offline: "离线", connecting: "连接中", loading: "读取中", signedOut: "未登录",
+  noSubscription: "无订阅额度", unsupported: "当前版本不支持", error: "暂无法刷新",
+  unavailable: "请重新打开面板",
+};
+const quotaPlans = {
+  free: "Free", go: "Go", plus: "Plus", pro: "Pro", prolite: "Pro Lite", team: "Team",
+  business: "Business", business_prolite: "Business Pro Lite", self_serve_business_usage_based: "Business 按量",
+  enterprise: "Enterprise", ent26: "Enterprise", enterprise_cbp_automation: "Enterprise Automation",
+  enterprise_cbp_usage_based: "Enterprise 按量", edu: "Edu", edu_plus: "Edu Plus", edu_pro: "Edu Pro",
+  sci: "Sci", sci_plus: "Sci Plus", unknown: "未知",
+};
+
+function quotaWindowName(minutes, compact = false) {
+  /*
+   * 以实际窗口时长命名。摘要用短标签，详情用完整时长。
+   */
+  if (minutes === 10080) return compact ? "周" : "周额度";
+  if (!minutes) return compact ? "额度" : "用量窗口";
+  const [value, unit, shortUnit] = minutes % 1440 === 0 ? [minutes / 1440, "天", "d"]
+    : minutes % 60 === 0 ? [minutes / 60, "小时", "h"] : [minutes, "分钟", "m"];
+  return compact ? `${value}${shortUnit}` : `${value} ${unit}额度`;
+}
+
+function quotaWindows(bucket) {
+  // 主窗口和次窗口可以分别为空，顺序由时长决定。
+  return [bucket?.primary, bucket?.secondary].filter(Boolean)
+    .sort((a, b) => (a.windowDurationMins || Infinity) - (b.windowDurationMins || Infinity));
+}
+
+function quotaPercent(value) {
+  return Number.isFinite(value) ? (value > 0 && value < .1 ? "<0.1%" : `${quotaNumber.format(value)}%`) : "—";
+}
+
+function quotaLevel(value) {
+  return value === 0 ? "empty" : value <= 20 && value != null ? "low" : "normal";
+}
+
+function quotaMeter(value, label) {
+  return Number.isFinite(value) ? `<progress class="quota-meter" max="100" value="${value}"
+    data-level="${quotaLevel(value)}" aria-label="${escape(label)}"></progress>` : "";
+}
+
+function quotaStatus() {
+  if (!state.connected && state.transport === "连接中断") return "offline";
+  return state.quota.status;
+}
+
+function positionQuotaCard() {
+  const card = $("quotaCard");
+  if (!quotaAnchor || !card.matches(":popover-open")) return;
+  const anchor = quotaAnchor.getBoundingClientRect();
+  const edge = 10, gap = 6;
+  const width = document.documentElement.clientWidth, height = document.documentElement.clientHeight;
+  const left = quotaAnchor.id === "quotaSummary" ? anchor.left : anchor.right - card.offsetWidth;
+  const top = anchor.bottom + gap + card.offsetHeight <= height - edge ? anchor.bottom + gap
+    : anchor.top - gap - card.offsetHeight;
+  card.style.left = `${Math.max(edge, Math.min(left, width - card.offsetWidth - edge))}px`;
+  card.style.top = `${Math.max(edge, Math.min(top, height - card.offsetHeight - edge))}px`;
+}
+
+function quotaDetails(quota, status) {
+  /*
+   * 渲染全部净化后的额度桶。若数据过期，在旧数值上方标出状态。
+   */
+  const buckets = Object.values(quota.buckets || {});
+  const warning = quotaStatusText[status];
+  const notice = warning ? `<p class="muted" role="status">${warning}${buckets.length ? " · 上次数据" : ""}</p>` : "";
+  const main = quota.buckets?.codex || buckets[0];
+  const plan = main?.planType || quota.planType;
+  const resets = quota.rateLimitResetCredits?.availableCount;
+  const meta = [quotaPlans[plan] && `套餐 ${quotaPlans[plan]}`,
+    Number.isInteger(resets) && `重置券 ${resets} 张`].filter(Boolean);
+  const content = buckets.map((bucket) => {
+    const name = bucket.limitName || (bucket.limitId === "codex" ? "Codex" : bucket.limitId);
+    const windows = quotaWindows(bucket).map((window) => {
+      const label = quotaWindowName(window.windowDurationMins);
+      const value = window.remainingPercent;
+      const time = window.resetsAt ? `<time class="muted" datetime="${new Date(window.resetsAt * 1000).toISOString()}">
+        ${quotaDate.format(window.resetsAt * 1000)} 重置</time>` : "";
+      return `<div class="quota-window"><div><span>${label}</span><strong class="numeric">${escape(quotaPercent(value))}</strong></div>
+        ${quotaMeter(value, label)}${time}</div>`;
+    }).join("");
+    const credits = bucket.credits?.unlimited ? "无限" : bucket.credits?.balance;
+    const bucketPlan = bucket.planType && bucket.planType !== plan && quotaPlans[bucket.planType];
+    return `<section>${buckets.length > 1 ? `<h3>${escape(name)}</h3>` : ""}${windows || '<p class="muted">未返回额度窗口</p>'}
+      ${bucketPlan ? `<p class="muted">套餐 ${bucketPlan}</p>` : ""}
+      ${credits != null ? `<p class="muted">Credits ${escape(credits)}</p>` : ""}</section>`;
+  }).join("");
+  return notice + (meta.length ? `<p class="muted">${meta.join(" · ")}</p>` : "") +
+    (content || (status === "ok" ? '<p class="muted">未返回额度窗口</p>' : ""));
+}
+
+function renderQuota() {
+  const card = $("quotaCard");
+  const quota = state.quota;
+  const status = quotaStatus();
+  const windows = quotaWindows(quota.buckets?.codex || Object.values(quota.buckets || {})[0]);
+  const known = windows.filter((window) => Number.isFinite(window.remainingPercent));
+  const minimum = known.length ? Math.min(...known.map((window) => window.remainingPercent)) : undefined;
+  const values = known.map((window) => {
+    const name = quotaWindowName(window.windowDurationMins, true);
+    const short = name === "周" && known.length === 1 ? "周余" : name;
+    return `${short} ${quotaPercent(window.remainingPercent)}`;
+  }).join(" · ");
+  const label = quotaStatusText[status];
+  for (const anchor of [$("quotaSummary"), $("quotaPill")]) {
+    const summary = anchor.id === "quotaSummary";
+    anchor.hidden = summary ? !state.ready : wide.matches || !state.inside || !state.rows.has(state.selected);
+    if (anchor.hidden) continue;
+    anchor.title = ["Codex 额度", values, label].filter(Boolean).join(" · ");
+    anchor.setAttribute("aria-label", anchor.title);
+    anchor.dataset.level = quotaLevel(minimum);
+    const compact = minimum === undefined ? "额度" : escape(quotaPercent(minimum));
+    updateHTML(anchor, summary ? `<span class="numeric">${escape([values, label].filter(Boolean).join(" · ") || "额度 —")}</span>
+      ${quotaMeter(minimum, "额度窗口最低剩余百分比")}` : compact);
+  }
+  if (!quotaAnchor || !card.matches(":popover-open")) return;
+  if (!quotaAnchor.getClientRects().length) {
+    card.hidePopover();
+    return;
+  }
+  updateHTML($("quotaContent"), quotaDetails(quota, status) +
+    (quotaRequestFailed ? '<p class="muted" role="status">刷新请求失败，请重试</p>' : ""));
+  const updated = quota.updatedAt || quota.pulledAt;
+  $("quotaUpdated").textContent = updated ? `${quotaDate.format(updated * 1000)} 更新` : "";
+  const busy = status !== "offline" && Boolean(quota.refreshing || quotaRequest);
+  const refresh = $("quotaRefresh");
+  refresh.setAttribute("aria-busy", String(busy));
+  refresh.setAttribute("aria-disabled", String(busy || ["offline", "unsupported", "unavailable"].includes(status)));
+  refresh.textContent = busy ? "刷新中" : "刷新";
+  positionQuotaCard();
+}
+
+async function requestQuota(force) {
+  if (quotaRequest || ["offline", "unsupported", "unavailable"].includes(quotaStatus())) return;
+  quotaRequestFailed = false;
+  quotaRequest = true;
+  renderQuota();
+  try {
+    await json("/api/quota/refresh", { force });
+  } catch {
+    quotaRequestFailed = force;
+  } finally {
+    quotaRequest = false;
+    renderQuota();
+  }
+}
+
+for (const id of ["quotaSummary", "quotaPill"]) {
+  $(id).addEventListener("click", () => {
+    const anchor = $(id), card = $("quotaCard");
+    if (card.matches(":popover-open")) card.hidePopover();
+    quotaAnchor?.setAttribute("aria-expanded", "false");
+    quotaAnchor = anchor;
+    anchor.setAttribute("aria-expanded", "true");
+    card.showPopover({ source: anchor });
+    renderQuota();
+    void requestQuota(false);
+  });
+}
+$("quotaCard").addEventListener("toggle", (event) => {
+  if (event.newState !== "closed" || $("quotaCard").matches(":popover-open")) return;
+  quotaAnchor?.setAttribute("aria-expanded", "false");
+  quotaAnchor = null;
+});
+$("quotaClose").addEventListener("click", () => $("quotaCard").hidePopover());
+$("quotaRefresh").addEventListener("click", () => {
+  if (quotaAnchor && $("quotaRefresh").getAttribute("aria-disabled") !== "true")
+    void requestQuota(true);
+});
+window.addEventListener("resize", positionQuotaCard);
 
 function indicator(kind) {
   return `<span class="dot ${kind}" aria-hidden="true"></span>`;
@@ -947,6 +1127,10 @@ function receive(event) {
       }
     }
   }
+  if (event.kind === "quota") {
+    state.quota = event.quota;
+    quotaRequestFailed = false;
+  }
   if (event.kind === "projects") state.projects = event.projects;
   if (event.kind === "thread" && state.hosts.has(event.thread.host))
     state.rows.set(keyOf(event.thread.host, event.thread.id), event.thread);
@@ -978,6 +1162,7 @@ async function snapshot() {
   state.cursor = data.cursor;
   state.rows = new Map(data.threads.map((row) => [keyOf(row.host, row.id), row]));
   state.hosts = new Map(data.hosts.map((host) => [host.id, host]));
+  state.quota = data.quota || { status: "unavailable" };
   state.projects = Array.isArray(data.projects) ? data.projects : [];
   if (!state.hosts.has(state.filter)) state.filter = "";
   state.ready = true;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import tempfile
 import threading
 import time
@@ -11,7 +12,7 @@ from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
-from bridge import CORE, TITLE_PREFIX, PanelError, Rpc, RpcError, discover_hosts
+from bridge import CORE, TITLE_PREFIX, PanelError, Rpc, RpcError, discover_hosts, quota_bucket, read_quota
 from media import MediaStore
 from projects import ProjectStore
 
@@ -38,6 +39,22 @@ TERMINAL = {"completed", "failed", "interrupted", "cancelled", "canceled"}
 INACTIVE = {"idle", "notLoaded", "systemError"}
 TEXT_LIMIT = 160_000  # 单项内容上限，避免长命令占满事件缓存。
 MAX_HISTORY_PAGE = 12  # 每次从 daemon 取的回合数。
+QUOTA_TTL = 120  # 额度快照有效期（秒），独立于线程巡检。
+
+
+def merge_quota_buckets(buckets, incoming):
+    '''
+    合并按 limitId 索引的额度桶，保留部分通知未提供的窗口字段。
+    显式空值表示窗口或余额已移除。
+    '''
+    merged = dict(buckets)
+    for key, value in incoming.items():
+        previous = merged.get(key, {})
+        merged[key] = {**previous, **value}
+        for field in ("primary", "secondary", "credits"):
+            if isinstance(previous.get(field), dict) and isinstance(value.get(field), dict):
+                merged[key][field] = {**previous[field], **value[field]}
+    return merged
 
 
 def is_guardian_thread(thread, legacy=False):
@@ -159,6 +176,15 @@ class Dashboard:
         self.status_revision = {}
         self.hosts = {}
         self.workers = {}
+        # 同一账号只保留一份额度，由状态锁保护。
+        self.quota = {"status": "loading"}
+        self.quota_wire = None
+        self.quota_job = None
+        self.quota_epoch = 0
+        self.quota_pushes = {}
+        self.quota_due = 0
+        self.quota_backoff = 0
+
         self.state_file = state_dir / "snapshot.json"
         self.local_only = local_only
         self.project_store = project_store or ProjectStore(CORE["GLOBAL_STATE"])
@@ -235,6 +261,8 @@ class Dashboard:
                     self.workers[host].start()
         for worker in removed:
             worker.close()
+        if removed:
+            self.refresh_quota()
 
     def refresh_projects(self):
         '''
@@ -269,6 +297,9 @@ class Dashboard:
         next_save = time.monotonic() + 4
         next_scan = time.monotonic() + 30
         while not self.stopped.wait(1):
+            with self.cond:
+                if self.quota_backoff and time.monotonic() >= self.quota_due:
+                    self.refresh_quota()
             self.reconcile_guardian_approvals()
             now = time.monotonic()
             if now < next_save:
@@ -289,7 +320,7 @@ class Dashboard:
         原子保存列表和最近阅读的历史。保留有限数量的详情以便离线首屏。
         '''
         with self.cond:
-            snapshot = self.snapshot()
+            snapshot = self.snapshot(include_quota=False)
             keys = sorted(self.views, key=lambda k: self.rows.get(k, {}).get("updatedAt") or 0)[-16:]
             snapshot["details"] = [
                 {"host": k[0], "id": k[1], "view": {
@@ -325,6 +356,107 @@ class Dashboard:
         self.maintenance.join(timeout=5)
         self.persist()
 
+    def publish_quota(self, quota):
+        '''
+        调用方持有状态锁。替换内存快照并通过现有事件流通知面板。
+        '''
+        if quota != self.quota:
+            self.quota = quota
+            self.emit("quota", quota=quota)
+
+    def quota_notice(self, method, params):
+        '''
+        处理无线程的账户通知。账号变更后丢弃旧缓存及在途 RPC 的结果。
+        '''
+        if method == "account/updated":
+            self.quota_epoch += 1
+            self.quota_pushes = {}
+            self.quota_due = self.quota_backoff = 0
+            self.publish_quota({"status": "loading"})
+            self.refresh_quota()
+            return
+        bucket = quota_bucket(params.get("rateLimits"))
+        if bucket:
+            incoming = {bucket["limitId"]: bucket}
+            if self.quota_job and self.quota_job == (self.quota_wire, self.quota_epoch):
+                self.quota_pushes = merge_quota_buckets(self.quota_pushes, incoming)
+            self.publish_quota({**self.quota, "status": "ok", "updatedAt": time.time(),
+                               "buckets": merge_quota_buckets(self.quota.get("buckets", {}), incoming)})
+
+    def quota_connection(self):
+        '''
+        调用方持有状态锁。优先选择本机，只在本机不可用时选择一个在线连接。
+        '''
+        local = self.workers.get("local")
+        for worker in (local, *self.workers.values()):
+            if not worker or self.hosts.get(worker.name, {}).get("state") != "online":
+                continue
+            wire = worker.rpc
+            if wire and not wire.closed.is_set():
+                return wire
+        return None
+
+    def refresh_quota(self, *, force=False):
+        '''
+        按 TTL、退避和在途状态合并请求。后台独立查询，调用方无需等待 RPC。
+        '''
+        with self.cond:
+            if self.stopped.is_set():
+                return
+            wire = self.quota_connection()
+            if wire is not self.quota_wire:
+                self.quota_wire = wire
+                self.quota_due = self.quota_backoff = 0
+            if wire is None:
+                self.publish_quota({**self.quota, "status": "offline", "refreshing": False})
+                return
+            if self.quota_job:
+                return
+            if time.monotonic() < self.quota_due and (not force or self.quota_backoff):
+                return
+            job = (wire, self.quota_epoch)
+            self.quota_job = job
+            self.quota_pushes = {}
+            status = "loading" if self.quota["status"] == "offline" else self.quota["status"]
+            self.publish_quota({**self.quota, "status": status, "refreshing": True})
+            threading.Thread(target=self.pull_quota, args=(job,), name="decodex-quota", daemon=True).start()
+
+    def pull_quota(self, job):
+        '''
+        查询当前连接的额度。只发布安全状态码，并保留 RPC 开始后收到的额度推送。
+        '''
+        wire, epoch = job
+        try:
+            result = read_quota(wire)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
+            status = "error"
+            if isinstance(error, RpcError):
+                if error.code == -32601:
+                    status = "unsupported"
+                elif error.code == 401 or re.search(r"\b401\b|not (?:logged in|authenticated)", str(error), re.I):
+                    status = "signedOut"
+            result = {"status": status}
+        with self.cond:
+            self.quota_job = None
+            if self.stopped.is_set():
+                return
+            if wire is not self.quota_connection() or self.quota_epoch != epoch:
+                # 首选连接或账号已变化，释放旧请求后重新选择当前连接。
+                self.refresh_quota()
+                return
+            now = time.time()
+            if result["status"] == "error":
+                self.quota_backoff = min(120, max(15, self.quota_backoff * 2))
+                self.quota_due = time.monotonic() + self.quota_backoff
+                self.publish_quota({**self.quota, "status": "error", "refreshing": False})
+            else:
+                self.quota_backoff = 0
+                self.quota_due = time.monotonic() + QUOTA_TTL
+                if result["status"] == "ok":
+                    result["buckets"] = merge_quota_buckets(result["buckets"], self.quota_pushes)
+                    result["updatedAt"] = now
+                self.publish_quota({**result, "pulledAt": now, "refreshing": False})
+
     def emit(self, kind, **payload):
         '''
         调用方持有状态锁，将快照变更写入可按游标回放的缓冲区。
@@ -334,15 +466,18 @@ class Dashboard:
         self.cond.notify_all()
         return self.cursor
 
-    def snapshot(self):
+    def snapshot(self, *, include_quota=True):
         '''
         输出主机、线程列表和与快照对应的事件游标。
         '''
         with self.cond:
-            return {"stream": self.stream, "cursor": self.cursor, "prefix": TITLE_PREFIX,
+            snapshot = {"stream": self.stream, "cursor": self.cursor, "prefix": TITLE_PREFIX,
                     "hosts": list(self.hosts.values()),
                     "projects": self.projects,
                     "threads": [v for (host, _), v in self.rows.items() if host in self.hosts]}
+            if include_quota:
+                snapshot["quota"] = self.quota
+            return snapshot
 
     def since(self, stream, after, timeout):
         '''
@@ -734,6 +869,12 @@ class Dashboard:
         '''
         method = message["method"]
         p = message.get("params") or {}
+        if method in {"account/rateLimits/updated", "account/updated"}:
+            with self.cond:
+                worker = self.workers.get(host)
+                if worker and "id" not in message and isinstance(p, dict) and not self.stopped.is_set():
+                    self.quota_notice(method, p)
+            return
         thread_id = p.get("threadId") or (p.get("thread") or {}).get("id")
         if not thread_id:
             return
@@ -980,7 +1121,8 @@ class Host:
             board.update_host(self.name, state="connecting")
             try:
                 wire = Rpc(self.name, self.receive, self.wake.set)
-                self.rpc = wire
+                with board.cond:
+                    self.rpc = wire
                 if self.stopped():
                     return
                 with self.resume_lock:
@@ -988,6 +1130,7 @@ class Host:
                 board.resuming_host(self.name)
                 board.update_host(self.name, state="online", version=wire.info.get("userAgent", ""),
                                   lastSeen=time.time(), gap=bool(board.hosts.get(self.name, {}).get("gap")))
+                board.refresh_quota()
                 self.refresh(wire)
                 delay = 1
                 refreshed = time.monotonic()
@@ -1006,12 +1149,14 @@ class Host:
             except (OSError, RuntimeError, TimeoutError):
                 pass
             finally:
-                self.rpc = None
+                with board.cond:
+                    self.rpc = None
                 if wire:
                     wire.close()
                 if not self.stopped():
                     board.update_host(self.name, state="offline",
                                       gap=bool(wire) or board.hosts.get(self.name, {}).get("gap", False))
+                    board.refresh_quota()
             if self.stopped():
                 return
             self.wake.wait(delay)

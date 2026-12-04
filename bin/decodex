@@ -632,7 +632,7 @@ class AppServerClient:
         info = self.request(
             "initialize",
             {
-                "clientInfo": {"name": "decodex", "version": "2.1.1"},
+                "clientInfo": {"name": "decodex", "version": "2.2.0"},
                 "capabilities": {"experimentalApi": True},
             },
             timeout=15.0,
@@ -1272,6 +1272,7 @@ def cmd_start(args: argparse.Namespace) -> None:
             "cwd": cwd,
             "ephemeral": False,
             "threadSource": "user",
+            "serviceTier": args.service_tier or "default",  # 新线程默认采用标准档，避免继承 daemon 的 Fast。
             "approvalPolicy": args.approval_policy,
             "approvalsReviewer": args.approvals_reviewer,
         }
@@ -1279,9 +1280,6 @@ def cmd_start(args: argparse.Namespace) -> None:
             start_params["model"] = args.model
         if args.sandbox:
             start_params["sandbox"] = args.sandbox
-        if args.service_tier is not None:
-            start_params["serviceTier"] = args.service_tier
-
         res = client.request("thread/start", start_params)
         thread = res.get("thread") or {}
         thread_id = thread.get("id")

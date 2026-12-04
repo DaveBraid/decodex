@@ -54,6 +54,8 @@
           <input id="search" type="search" placeholder="搜索线程、项目或主机">
         </label>
         <div id="hosts" class="host-filters" role="group" aria-label="按主机筛选"></div>
+        <button id="quotaSummary" class="quota-summary" type="button" aria-haspopup="dialog"
+                aria-controls="quotaCard" aria-expanded="false" hidden></button>
       </div>
       <div id="overviewNotice"></div>
       <nav id="threads" class="thread-list" aria-label="线程列表" aria-busy="true">
@@ -77,11 +79,15 @@
           </div>
           <span id="threadStatus" class="badge"></span>
         </header>
-        <div id="tabs" class="tabs" role="tablist" aria-label="线程视图">
-          <button id="tab-stream" aria-controls="content" type="button" data-tab="stream" role="tab" aria-selected="true">实时流</button>
-          <button id="tab-diff" aria-controls="content" type="button" data-tab="diff" role="tab" aria-selected="false" tabindex="-1">变更 Diff</button>
-          <button id="tab-queue" aria-controls="content" type="button" data-tab="queue" role="tab" aria-selected="false" tabindex="-1">队列</button>
+        <div class="tabs">
+          <div id="tabs" role="tablist" aria-label="线程视图">
+            <button id="tab-stream" aria-controls="content" type="button" data-tab="stream" role="tab" aria-selected="true">实时流</button>
+            <button id="tab-diff" aria-controls="content" type="button" data-tab="diff" role="tab" aria-selected="false" tabindex="-1">变更 Diff</button>
+            <button id="tab-queue" aria-controls="content" type="button" data-tab="queue" role="tab" aria-selected="false" tabindex="-1">队列</button>
+          </div>
           <span id="transport" class="muted" role="status"></span>
+          <button id="quotaPill" class="quota-pill" type="button" aria-haspopup="dialog"
+                  aria-controls="quotaCard" aria-expanded="false" hidden></button>
         </div>
         <div id="notices" aria-live="polite"></div>
         <div class="view-body">
@@ -126,6 +132,19 @@
       </div>
     </section>
   </main>
+  <section id="quotaCard" class="quota-card" popover="auto" role="dialog" aria-labelledby="quotaTitle">
+    <header class="quota-card-header">
+      <h2 id="quotaTitle">Codex 额度</h2>
+      <button id="quotaClose" type="button" aria-label="关闭额度详情" autofocus>
+        <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+      </button>
+    </header>
+    <div id="quotaContent"></div>
+    <footer class="quota-card-footer">
+      <span id="quotaUpdated" class="muted"></span>
+      <button id="quotaRefresh" type="button">刷新</button>
+    </footer>
+  </section>
   <div id="threadTooltip" class="thread-tooltip" role="tooltip" hidden>
     <div class="thread-tooltip-title" hidden></div><code></code>
   </div>

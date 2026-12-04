@@ -121,6 +121,8 @@ start or extend Codex inference.
   `~/.decodex/cache/media` remain available offline. The default budget is
   500 MiB across hosts, with limits of 20 MiB per image and 200 MiB per video
   or other file.
+- **Account quota.** The summary bar and compact entry open a detailed card
+  with remaining usage and reset times by account and host. Quota updates stream live.
 - **Sidecar visuals in v2.1.0.** Controls and view transitions honor reduced
   motion. Running titles shimmer, and new streamed text fades in. Hover over a
   title to see its thread ID by the pointer. Durations shown in seconds use
@@ -169,10 +171,10 @@ decodex inspect --host my-gpu-box --thread <thread-id> --limit 10
 
 ### Fast mode
 
-Leave Fast off by default to conserve quota. Enable it when the user explicitly requests it or the task is especially urgent.
+`decodex start` creates threads at Standard speed by default, even when the target daemon defaults to Fast. Enable Fast when the user explicitly requests it or the task is especially urgent. `steer` preserves the existing thread tier when no tier flags are given.
 
 - Add `--fast` to `start` or `steer` to set the thread default. `--service-tier default` switches the thread to standard speed while sending your prompt.
-- Add `--fast-once` to `start` or to `steer` when the thread is idle. This sets `serviceTierForTurn` for the new turn. Use `--turn-service-tier default` for one standard-speed turn on a Fast thread. If `steer` finds an active turn, it reports an error before sending the prompt.
+- Add `--fast-once` to `start` or to `steer` when the thread is idle. This sets `serviceTierForTurn` for the new turn. With only `--fast-once`, `start` uses Fast for the first turn and Standard for subsequent turns. Use `--turn-service-tier default` for one standard-speed turn on a Fast thread. If `steer` finds an active turn, it reports an error before sending the prompt.
 - Use `decodex fast` to change the thread default during an active turn. The command sends no prompt and the running turn continues with its existing settings.
 
 ```bash
@@ -180,7 +182,7 @@ decodex fast --host local --thread <thread-id> --on
 decodex fast --host local --thread <thread-id> --off
 ```
 
-The explicit tier flags (`--service-tier`, `--turn-service-tier`, and `fast --tier`) accept `default`, `fast`, or `priority`. DeCodex sends `priority` for Fast and `default` for standard speed. The CLI inherits the daemon's thread defaults when tier flags are omitted. `start`, `steer`, and `status` report the thread's `serviceTier`. When a turn has a CLI override, the matching result also reports `turnServiceTier`. The cached `meta.json` associates the last override with `turnServiceTierTurnId`. The native settings RPC was tested with Codex 0.171.
+The explicit tier flags (`--service-tier`, `--turn-service-tier`, and `fast --tier`) accept `default`, `fast`, or `priority`. DeCodex sends `priority` for Fast and `default` for standard speed. `start`, `steer`, and `status` report the thread's `serviceTier`. When a turn has a CLI override, the matching result also reports `turnServiceTier`. The cached `meta.json` associates the last override with `turnServiceTierTurnId`. The native settings RPC was tested with Codex 0.171.
 
 ## Configuration (Environment Variables)
 
